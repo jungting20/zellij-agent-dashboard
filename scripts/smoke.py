@@ -416,7 +416,10 @@ fn main() {
                      call(first, "action", "list-clients"))
             arguments = wait_for("orchestration fixture receives its initial prompt",
                                  lambda: (project / "launch-args.log").read_text())
-            assert "--model\ngpt-6.2-sol\n--\n너는 Zellij 대시보드" in arguments
+            assert arguments.startswith(
+                '--dangerously-bypass-approvals-and-sandbox\n'
+                '-c\nmodel_reasoning_effort="medium"\n'
+                '--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드')
             assert "codex/<슬러그>" in arguments and "워커를 폴링하지" in arguments
             prefix = shlex.split(next(line for line in arguments.splitlines() if line.startswith("'")))
             worker_path = directory / f"{project.name}-wt" / "fixture"
@@ -439,7 +442,8 @@ fn main() {
                  and a["pane"]["presence"] == "present"
                  and a["parent_id"] == parent["identity"]["agent_id"]), None))
             assert parent["pane"]["tab_id"] == child["pane"]["tab_id"]
-            assert (worker_path / "launch-args.log").read_text().endswith(
+            assert (worker_path / "launch-args.log").read_text() == (
+                "--dangerously-bypass-approvals-and-sandbox\n"
                 "--model\ngpt-6.2-astra\n--\n" + worker_prompt)
             assert parent_pane in call(first, "action", "list-clients")
             call(first, "action", "start-or-reload-plugin", f"file:{wasm}",

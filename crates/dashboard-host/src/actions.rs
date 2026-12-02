@@ -332,10 +332,13 @@ fn launch(
     args.extend(flags.iter().map(std::ffi::OsString::from));
     let (model, prompt) = match mode {
         LaunchMode::Standard => (None, String::new()),
-        LaunchMode::Orchestrator { state, .. } => (
-            Some(CodexWorkerModel::Sol),
-            orchestration::prompt(state, &request.request_id)?,
-        ),
+        LaunchMode::Orchestrator { state, .. } => {
+            args.extend(["-c".into(), r#"model_reasoning_effort="medium""#.into()]);
+            (
+                Some(CodexWorkerModel::Astra),
+                orchestration::prompt(state, &request.request_id)?,
+            )
+        }
         LaunchMode::Worker { model, prompt } => (Some(model), prompt.into()),
     };
     if let Some(model) = model {
