@@ -98,7 +98,9 @@ impl Dashboard {
                     .find(|a| Some(&a.identity.agent_id) == self.view.selected_id.as_ref())
             })
             .cloned();
-        if !matches!(kind, MenuKind::Add | MenuKind::Recent | MenuKind::Requests) && agent.is_none()
+        if !kind.is_directory_picker()
+            && !matches!(kind, MenuKind::Add | MenuKind::Requests)
+            && agent.is_none()
         {
             self.message = "선택한 에이전트가 없습니다".into();
             return;
@@ -110,6 +112,7 @@ impl Dashboard {
             MenuKind::QueueResume => "예약 재개 확인",
             MenuKind::Alias => "태그",
             MenuKind::Recent => "새 에이전트",
+            MenuKind::OrchestratorDirectory => "새 Codex 오케스트레이터",
             MenuKind::Worktree => "Worktree",
             MenuKind::Requests => "최근 조작 결과 · 에디터 복원",
             _ => "작업",
@@ -142,11 +145,9 @@ impl Dashboard {
                 ("g: lazygit".into(), "lazygit".into()),
             ];
         }
-        if matches!(kind, MenuKind::Recent | MenuKind::Worktree) {
+        if kind.is_directory_picker() || kind == MenuKind::Worktree {
             self.host("catalog", None, "catalog");
-            if kind == MenuKind::Recent {
-                menu.busy = true;
-            }
+            menu.busy = kind.is_directory_picker();
         }
         if kind == MenuKind::Requests {
             menu.busy = true;
@@ -440,34 +441,39 @@ impl Dashboard {
                         self.submit(Action::Alias { target, alias });
                     }
                 }
-                MenuKind::Recent => {
-                    let directory = if menu.input.text.starts_with('/') {
-                        menu.input.text.clone()
+                MenuKind::Recent | MenuKind::Tool | MenuKind::OrchestratorDirectory => {
+                    let (directory, tool) = if kind == MenuKind::Tool {
+                        let Some(tool) = chosen else {
+                            return;
+                        };
+                        (menu.directory.clone(), Some(tool))
                     } else {
-                        chosen.unwrap_or_default()
+                        let directory = if menu.input.text.starts_with('/') {
+                            menu.input.text.clone()
+                        } else {
+                            chosen.unwrap_or_default()
+                        };
+                        if directory.is_empty() {
+                            menu.error = "경로를 입력하거나 선택하세요".into();
+                            return;
+                        }
+                        if kind == MenuKind::Recent {
+                            menu.directory = directory;
+                            menu.kind = MenuKind::Tool;
+                            menu.options = menu
+                                .catalog
+                                .tools
+                                .iter()
+                                .map(|t| (t.clone(), t.clone()))
+                                .collect();
+                            menu.selected = 0;
+                            if menu.options.is_empty() {
+                                menu.error = "설치된 에이전트가 없습니다".into();
+                            }
+                            return;
+                        }
+                        (directory, None)
                     };
-                    if directory.is_empty() {
-                        menu.error = "경로를 입력하거나 선택하세요".into();
-                        return;
-                    }
-                    menu.directory = directory;
-                    menu.kind = MenuKind::Tool;
-                    menu.options = menu
-                        .catalog
-                        .tools
-                        .iter()
-                        .map(|t| (t.clone(), t.clone()))
-                        .collect();
-                    menu.selected = 0;
-                    if menu.options.is_empty() {
-                        menu.error = "설치된 에이전트가 없습니다".into();
-                    }
-                }
-                MenuKind::Tool => {
-                    let Some(tool) = chosen else {
-                        return;
-                    };
-                    let directory = menu.directory.clone();
                     let session = if self.view.source_session.is_empty() {
                         target
                             .as_ref()
@@ -486,11 +492,18 @@ impl Dashboard {
                         menu.error = "실행할 Zellij 세션이 없습니다".into();
                         return;
                     };
-                    self.submit(Action::Launch {
-                        session,
-                        epoch,
-                        cwd: directory,
-                        tool,
+                    self.submit(match tool {
+                        Some(tool) => Action::Launch {
+                            session,
+                            epoch,
+                            cwd: directory,
+                            tool,
+                        },
+                        None => Action::LaunchOrchestrator {
+                            session,
+                            epoch,
+                            cwd: directory,
+                        },
                     });
                 }
                 MenuKind::Worktree => match chosen.as_deref() {
@@ -621,15 +634,14 @@ impl Dashboard {
                     serde_json::from_slice::<Catalog>(stdout),
                     self.view.menu.as_mut(),
                 ) {
-                    if matches!(
-                        menu.kind,
-                        MenuKind::Recent
-                            | MenuKind::Worktree
-                            | MenuKind::WorktreeName
-                            | MenuKind::WorktreeTool
-                    ) {
+                    if menu.kind.is_directory_picker()
+                        || matches!(
+                            menu.kind,
+                            MenuKind::Worktree | MenuKind::WorktreeName | MenuKind::WorktreeTool
+                        )
+                    {
                         menu.busy = false;
-                        if menu.kind == MenuKind::Recent {
+                        if menu.kind.is_directory_picker() {
                             menu.options = catalog
                                 .directories
                                 .iter()
@@ -702,16 +714,6 @@ impl Dashboard {
                 }
                 self.active_request = None;
                 self.message = result.message.clone();
-                if kind != "history-result"
-                    && matches!(result.request.action, Action::Orchestrate { .. })
-                    && result.state == RequestState::Succeeded
-                {
-                    if let Some(pane) = result.pane_id {
-                        focus_terminal_pane(pane, true, false);
-                        close_self();
-                        return;
-                    }
-                }
                 if matches!(result.request.action, Action::Editor { .. })
                     && result.state == RequestState::Succeeded
                 {

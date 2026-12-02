@@ -13,6 +13,7 @@ pub enum MenuKind {
     Alias,
     AliasCustom,
     Recent,
+    OrchestratorDirectory,
     Tool,
     Worktree,
     WorktreeName,
@@ -22,6 +23,12 @@ pub enum MenuKind {
     Shell,
     Result,
     Requests,
+}
+
+impl MenuKind {
+    pub fn is_directory_picker(self) -> bool {
+        matches!(self, Self::Recent | Self::OrchestratorDirectory)
+    }
 }
 
 #[derive(Default)]
@@ -116,17 +123,14 @@ impl Menu {
         }
     }
     pub fn editing(&self) -> bool {
-        matches!(
-            self.kind,
-            MenuKind::Input
-                | MenuKind::AliasCustom
-                | MenuKind::Recent
-                | MenuKind::WorktreeName
-                | MenuKind::Shell
-        )
+        self.kind.is_directory_picker()
+            || matches!(
+                self.kind,
+                MenuKind::Input | MenuKind::AliasCustom | MenuKind::WorktreeName | MenuKind::Shell
+            )
     }
     pub fn matches(&self) -> Vec<&(String, String)> {
-        if self.kind != MenuKind::Recent {
+        if !self.kind.is_directory_picker() {
             return self.options.iter().collect();
         }
         let query = self.input.text.to_lowercase();
@@ -209,6 +213,7 @@ impl Menu {
             MenuKind::Queue => "↑↓ 선택 · Enter 내용 · d 예약 취소 · r 중단 확인/재개 · Esc 닫기",
             MenuKind::Input => "Enter 전송/예약 · Alt+Enter 줄바꿈 · Ctrl+e 에디터 · Esc 취소",
             MenuKind::Recent => "검색/경로 입력 · ↑↓ 선택 · Enter 다음 · Esc 취소",
+            MenuKind::OrchestratorDirectory => "검색/경로 입력 · ↑↓ 선택 · Enter 실행 · Esc 취소",
             MenuKind::Result => "↑↓/PgUp/PgDn 스크롤 · Esc 닫기",
             MenuKind::Worktree => "a 추가 · s 셸 · m 병합 · t 자식 이동 · g lazygit · Esc 닫기",
             _ => "↑↓ 선택 · Enter 적용 · Esc 취소",

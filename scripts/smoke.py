@@ -339,6 +339,12 @@ load_plugins {{
             p["menu"] == "Recent" and not p["menu_busy"] for p in ping(first, "dashboard")))
         os.write(clients[0].fd, b"\x1b[27u")
         wait_for("Escape closes direct new-agent flow", lambda: all(p["menu"] is None for p in ping(first, "dashboard")))
+        os.write(clients[0].fd, b"o")
+        wait_for("o opens directory selection without an agent", lambda: any(
+            p["menu"] == "OrchestratorDirectory" and not p["menu_busy"] for p in ping(first, "dashboard")))
+        os.write(clients[0].fd, b"\x1b[27u")
+        wait_for("Escape cancels orchestration directory selection", lambda: all(
+            p["menu"] is None for p in ping(first, "dashboard")))
         os.write(clients[0].fd, b"/" + b"\x7f" * len(f"{run_id}-no-agent") + b"\r")
         wait_for("empty-selection check restores dashboard query", lambda: all(
             p["query"] == "" for p in ping(first, "dashboard")))
@@ -392,8 +398,8 @@ fn main() {
             subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture", "-c",
                             "user.email=fixture@example.invalid", "commit", "-qm", "base",
                             "--allow-empty"], check=True)
-            origin = call(first, "action", "new-pane", "--cwd", str(project), "--", "/bin/sh").strip()
-            call(first, "action", "focus-pane-id", origin)
+            destination = sessions[1]
+            reference = call(destination, "action", "new-pane", "--cwd", str(project), "--", "/bin/sh").strip()
 
             def open_orchestration_dashboard():
                 plugin = call(first, "plugin", "--floating", "--configuration",
@@ -404,16 +410,22 @@ fn main() {
                     for p in ping(first, "dashboard")))
                 return plugin
 
-            open_orchestration_dashboard()
+            dashboard_pane = open_orchestration_dashboard()
             os.write(clients[0].fd, b"o")
+            wait_for("o loads the directory catalog", lambda: any(
+                p["menu"] == "OrchestratorDirectory" and not p["menu_busy"] for p in ping(first, "dashboard")))
+            os.write(clients[0].fd, (str(project) + "\r").encode())
             parent = wait_for("o launches a discoverable orchestration pane", lambda: next(
                 (a for a in discovered() if a.get("orchestrator") and a["pane"]["presence"] == "present"),
                 None))
             parent_pane = f'terminal_{parent["identity"]["pane_id"]}'
-            assert parent["identity"]["session_name"] == first
+            assert parent["identity"]["session_name"] == destination
             assert parent["cwd"] == str(project.resolve())
-            wait_for("o focuses the orchestration pane", lambda: parent_pane in
-                     call(first, "action", "list-clients"))
+            pane_rows = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
+            reference_row = next(p for p in pane_rows if p["id"] == int(reference.split("_")[-1]) and not p["is_plugin"])
+            assert parent["pane"]["tab_id"] == reference_row["tab_id"]
+            wait_for("o returns to the dashboard after launch", lambda: any(
+                p["menu"] is None for p in ping(first, "dashboard")))
             arguments = wait_for("orchestration fixture receives its initial prompt",
                                  lambda: (project / "launch-args.log").read_text())
             assert arguments.startswith(
@@ -442,7 +454,7 @@ fn main() {
             assert worker["state"] == "succeeded"
             worker_id = worker["pane_id"]
             child = wait_for("worker is associated with the orchestration generation", lambda: next(
-                (a for a in discovered() if a["identity"]["session_name"] == first
+                (a for a in discovered() if a["identity"]["session_name"] == destination
                  and a["identity"]["pane_id"] == worker_id
                  and a["pane"]["presence"] == "present"
                  and a["parent_id"] == parent["identity"]["agent_id"]), None))
@@ -463,23 +475,24 @@ fn main() {
                 [*worker_read_prefix, "--worker", unrelated["identity"]["agent_id"]],
                 env=worker_environment, capture_output=True, text=True)
             assert denied.returncode == 1 and "속한 워커가 아닙니다" in denied.stderr, denied
-            assert parent_pane in call(first, "action", "list-clients")
+            assert parent_pane not in call(destination, "action", "list-clients")
             call(first, "action", "start-or-reload-plugin", f"file:{wasm}",
                  "--configuration", f"mode=collector,{base_config}")
             wait_for("collector responds after orchestration reload", lambda: any(
                 p["permissions"] for p in ping(first)))
+            call(first, "action", "close-pane", "--pane-id", dashboard_pane)
             clients[0].capture = ""
             open_orchestration_dashboard()
-            os.write(clients[0].fd, f"/{first}\r".encode())
+            os.write(clients[0].fd, f"/{destination}\r".encode())
             wait_for("dashboard isolates the orchestration session", lambda: any(
-                p["query"] == first for p in ping(first, "dashboard")))
+                p["query"] == destination for p in ping(first, "dashboard")))
 
             def hierarchy_rendered():
                 terminal = ANSI.sub("", clients[0].capture)
                 return "ORCH orchestration project" in terminal and "↳ fixture" in terminal
 
             wait_for("dashboard renders the ORCH marker and its indented worker after reload", hierarchy_rendered)
-            call(first, "action", "close-pane", "--pane-id", parent_pane)
+            call(destination, "action", "close-pane", "--pane-id", parent_pane)
             rejected = subprocess.run(worker_args, capture_output=True, text=True)
             assert rejected.returncode == 1 and "pane" in rejected.stderr, rejected
             assert worker_path.is_dir()

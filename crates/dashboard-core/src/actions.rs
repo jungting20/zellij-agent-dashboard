@@ -32,6 +32,11 @@ pub enum Action {
         session: String,
         origin: u32,
     },
+    LaunchOrchestrator {
+        session: String,
+        epoch: String,
+        cwd: String,
+    },
     SpawnWorker {
         parent: Identity,
         model: CodexWorkerModel,
@@ -77,7 +82,9 @@ pub enum Action {
 impl Action {
     pub fn target(&self) -> Option<&Identity> {
         match self {
-            Self::Launch { .. } | Self::Orchestrate { .. } => None,
+            Self::Launch { .. } | Self::Orchestrate { .. } | Self::LaunchOrchestrator { .. } => {
+                None
+            }
             Self::SpawnWorker { parent, .. }
             | Self::Worktree { parent, .. }
             | Self::ShellChildren { parent, .. }

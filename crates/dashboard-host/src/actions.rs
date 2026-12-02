@@ -264,7 +264,7 @@ enum LaunchMode<'a> {
     Standard,
     Orchestrator {
         state: &'a Path,
-        origin: u32,
+        origin: Option<u32>,
     },
     Worker {
         model: CodexWorkerModel,
@@ -307,7 +307,7 @@ fn launch(
         )?;
         let reference = match mode {
             LaunchMode::Standard => None,
-            LaunchMode::Orchestrator { origin, .. } => Some(origin),
+            LaunchMode::Orchestrator { origin, .. } => origin,
             LaunchMode::Worker { .. } => parent.map(|p| p.pane_id),
         };
         if !panes.iter().any(|pane| {
@@ -517,7 +517,7 @@ fn execute(
                     parent: None,
                     mode: LaunchMode::Orchestrator {
                         state: dir,
-                        origin: *origin,
+                        origin: Some(*origin),
                     },
                 },
                 deps,
@@ -576,9 +576,29 @@ fn execute(
             session,
             epoch,
             cwd,
-            tool,
+            ..
+        }
+        | Action::LaunchOrchestrator {
+            session,
+            epoch,
+            cwd,
         } => {
+            let (tool, mode) = match &request.action {
+                Action::Launch { tool, .. } => (tool.as_str(), LaunchMode::Standard),
+                _ => (
+                    "codex",
+                    LaunchMode::Orchestrator {
+                        state: dir,
+                        origin: None,
+                    },
+                ),
+            };
             let path = self::cwd(cwd)?;
+            if matches!(mode, LaunchMode::Orchestrator { .. }) {
+                git(&path, &["rev-parse", "--show-toplevel"], deps).map_err(|error| {
+                    format!("오케스트레이터는 Git 저장소에서 실행해야 합니다: {error}")
+                })?;
+            }
             let mut inventory = process::inventory(deps.runner)?;
             if let Some(active) = deps.terminal.active_sessions()? {
                 inventory.epochs.retain(|name, _| active.contains(name));
@@ -589,7 +609,7 @@ fn execute(
             // Validate the tool before creating any Zellij resources.
             let (_, executable_name, _) = TOOLS
                 .iter()
-                .find(|(name, _, _)| name == tool)
+                .find(|(name, _, _)| *name == tool)
                 .ok_or("지원하지 않는 에이전트 도구")?;
             executable(executable_name)?;
             let existing = find_launch_tab(
@@ -633,7 +653,7 @@ fn execute(
                     directory: cwd,
                     tool,
                     parent: None,
-                    mode: LaunchMode::Standard,
+                    mode,
                 },
                 deps,
             )
@@ -878,7 +898,10 @@ pub fn action(
         Err(error) => {
             let launch_not_started = matches!(
                 request.action,
-                Action::Launch { .. } | Action::Orchestrate { .. } | Action::SpawnWorker { .. }
+                Action::Launch { .. }
+                    | Action::Orchestrate { .. }
+                    | Action::LaunchOrchestrator { .. }
+                    | Action::SpawnWorker { .. }
             ) && !locked.store.launches.contains_key(&request.request_id);
             let state = if matches!(
                 request.action,
