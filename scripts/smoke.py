@@ -421,13 +421,18 @@ fn main() {
                 '-c\nmodel_reasoning_effort="medium"\n'
                 '--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드')
             assert "codex/<슬러그>" in arguments and "워커를 폴링하지" in arguments
-            prefix = shlex.split(next(line for line in arguments.splitlines() if line.startswith("'")))
+            command_lines = [line for line in arguments.splitlines() if line.startswith("'")]
+            prefix = shlex.split(next(line for line in command_lines if " spawn-worker " in line))
+            worker_list_prefix = shlex.split(next(line for line in command_lines if " worker-list " in line))
+            worker_read_prefix = shlex.split(next(line for line in command_lines if " worker-read " in line))
             worker_path = directory / f"{project.name}-wt" / "fixture"
             worker_path.parent.mkdir()
             subprocess.run(["git", "-C", str(project), "worktree", "add", "-qb", "codex/fixture",
                             str(worker_path), "HEAD"], check=True)
             worker_prompt = "첫 줄 with 'quotes' and \"double quotes\"\n둘째 줄 $(literal) ZAD_LAUNCH_ID=not-the-launch"
-            worker_args = [*prefix, "--model", "astra", "--cwd", str(worker_path), "--prompt", worker_prompt]
+            prompt_file = directory / "worker-task.md"
+            prompt_file.write_text(worker_prompt)
+            worker_args = [*prefix, "--model", "astra", "--cwd", str(worker_path), "--prompt-file", str(prompt_file)]
             worker_environment = os.environ.copy()
             worker_environment["PATH"] = str(directory) + os.pathsep + worker_environment.get("PATH", "")
             invalid = subprocess.run([*prefix, "--model", "sol", "--cwd", str(project),
@@ -442,9 +447,22 @@ fn main() {
                  and a["pane"]["presence"] == "present"
                  and a["parent_id"] == parent["identity"]["agent_id"]), None))
             assert parent["pane"]["tab_id"] == child["pane"]["tab_id"]
-            assert (worker_path / "launch-args.log").read_text() == (
+            worker_launch_log = (worker_path / "launch-args.log").read_text()
+            assert worker_launch_log.startswith(
                 "--dangerously-bypass-approvals-and-sandbox\n"
-                "--model\ngpt-6.2-astra\n--\n" + worker_prompt)
+                "--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드 오케스트레이터가 실행한 워커")
+            assert worker_launch_log.endswith("\n=== TASK ===\n" + worker_prompt)
+            listed = json.loads(subprocess.check_output(worker_list_prefix, env=worker_environment, text=True))
+            assert [item["agent_id"] for item in listed] == [child["identity"]["agent_id"]], listed
+            read_out = json.loads(subprocess.check_output(
+                [*worker_read_prefix, "--worker", child["identity"]["agent_id"]],
+                env=worker_environment, text=True))
+            assert isinstance(read_out.get("text"), str), read_out
+            unrelated = next(a for a in rows if a["identity"]["agent_id"] != child["identity"]["agent_id"])
+            denied = subprocess.run(
+                [*worker_read_prefix, "--worker", unrelated["identity"]["agent_id"]],
+                env=worker_environment, capture_output=True, text=True)
+            assert denied.returncode == 1 and "속한 워커가 아닙니다" in denied.stderr, denied
             assert parent_pane in call(first, "action", "list-clients")
             call(first, "action", "start-or-reload-plugin", f"file:{wasm}",
                  "--configuration", f"mode=collector,{base_config}")

@@ -339,7 +339,7 @@ fn launch(
                 orchestration::prompt(state, &request.request_id)?,
             )
         }
-        LaunchMode::Worker { model, prompt } => (Some(model), prompt.into()),
+        LaunchMode::Worker { model, prompt } => (Some(model), orchestration::worker_prompt(prompt)),
     };
     if let Some(model) = model {
         args.extend([

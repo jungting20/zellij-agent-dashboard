@@ -151,6 +151,8 @@ fn run(
             }
             json(&result)
         }
+        "worker-list" => json(&orchestration::worker_list(&args[1..], deps)?),
+        "worker-read" => json(&orchestration::worker_read(&args[1..], deps)?),
         "result" => json(&actions::result(
             deps.repository,
             args.get(1).ok_or("result requires request ID")?,
@@ -160,7 +162,7 @@ fn run(
             deps,
         )?),
         "help" | "--help" => {
-            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH --prompt TEXT|hook --tool claude|hook-config>");
+            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
             Ok(())
         }
         "hook-config" => json(&hooks::claude_config(
