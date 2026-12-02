@@ -122,13 +122,25 @@ impl<'a> ZellijCli<'a> {
         // Creation returns before pane cwd metadata is always available.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let panes = self.list_panes(session, true, Duration::from_millis(1200))?;
+            let bytes = self.action(
+                session,
+                vec!["list-panes".into(), "--all".into(), "--json".into()],
+                Duration::from_millis(1200),
+                1024 * 1024,
+            )?;
+            // A newly started session can succeed before it has a JSON response.
+            let panes: Vec<CliPane> = if bytes.is_empty() {
+                vec![]
+            } else {
+                parse_panes(session, &bytes)?
+            };
             let tabs: std::collections::BTreeSet<_> = panes
                 .iter()
                 .filter(|pane| {
-                    expected_tab.is_none_or(|tab| pane.tab_id == Some(tab))
+                    !pane.is_plugin
+                        && expected_tab.is_none_or(|tab| pane.tab_id == Some(tab))
                         && pane
-                            .cwd
+                            .pane_cwd
                             .as_deref()
                             .and_then(|p| std::fs::canonicalize(p).ok())
                             .as_deref()
@@ -507,6 +519,40 @@ mod tests {
         );
         *runner.response.borrow_mut() = Ok(b"unexpected response".to_vec());
         assert!(host.active_sessions().is_err());
+    }
+
+    #[test]
+    fn project_tab_wait_retries_empty_startup_response_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(directory.path()).unwrap();
+        let session = SessionId("starting".into());
+        let response = serde_json::to_vec(&serde_json::json!([
+            {"id": 0, "is_plugin": false, "tab_id": 7, "pane_cwd": cwd}
+        ]))
+        .unwrap();
+        let runner = RecordingRunner::new(&response);
+        runner.responses.borrow_mut().push_back(vec![]);
+        let host = ZellijCli::new("zellij", &runner);
+        assert_eq!(host.wait_project_tab(&session, &cwd, None).unwrap(), 7);
+        assert_eq!(runner.calls.borrow().len(), 2);
+
+        *runner.response.borrow_mut() = Ok(vec![]);
+        assert!(host
+            .list_panes(&session, true, Duration::from_secs(1))
+            .is_err());
+        for invalid in [b"{}".as_slice(), b"not JSON"] {
+            *runner.response.borrow_mut() = Ok(invalid.to_vec());
+            let before = runner.calls.borrow().len();
+            assert!(host.wait_project_tab(&session, &cwd, None).is_err());
+            assert_eq!(runner.calls.borrow().len(), before + 1);
+        }
+        *runner.response.borrow_mut() = Err(CommandError::Timeout);
+        let before = runner.calls.borrow().len();
+        assert!(host
+            .wait_project_tab(&session, &cwd, None)
+            .unwrap_err()
+            .contains("timed out"));
+        assert_eq!(runner.calls.borrow().len(), before + 1);
     }
 
     #[test]
