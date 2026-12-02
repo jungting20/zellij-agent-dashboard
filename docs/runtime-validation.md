@@ -436,3 +436,13 @@ Zellij 0.45.0 임시 세션 두 개에서 Neovim을 사용해 대문자 `I`, 다
 최종 검증 후 `bash scripts/build.sh`와 `bash scripts/install.sh`로 설치하고 현재 작업 세션 `easydesk`의 collector를 reload했다. 기존 plugin ID 0 유지, 권한 승인과 오류 없음, poll 2→3 증가를 확인했다. 당시 열린 대시보드는 없어 다음 열기부터 설치본을 사용한다. 다른 세션은 reload하지 않았다. 설치본과 dist 해시는 일치하며 `.local/apply-prompt-editor.json`에 적용 결과를 기록했다. 이전 설치본과 SQLite 백업은 `.local/prompt-editor-backup-20261112`에 보존했다.
 
 사용자의 전체 세션 적용 요청에 따라 실행 중인 `운영`, `study`, `zellij-with-code-agent`, `wiki`, `loop`, `easydesk` 6개 세션에 같은 수정본을 reload했다. 모든 세션에서 collector ID 0 유지·중복 없음·권한 승인·오류 없음·Connected 응답과 poll 증가를 확인했다. 열린 대시보드는 없어 다음 열기부터 적용된다. 설치본과 dist 해시 및 최종 실행 세션 목록과 적용 목록의 일치를 확인했다. 적용 기록은 `.local/apply-prompt-editor-all.json`에 있다.
+
+## 2026-12-02 Codex 오케스트레이션
+
+Zellij 0.46.1 임시 세션에서 `python3 scripts/smoke.py --orchestration-only`를 실행했다. `o` 키로 오케스트레이터를 열고 초점을 이동했다. Codex fixture가 초기 프롬프트와 Sol 모델 인자를 받았다. 워커에는 Astra 모델 인자와 줄바꿈·따옴표가 포함된 작업 지시를 전달했다. collector를 reload하고 대시보드를 다시 열었을 때 `ORCH` 행과 `↳` 워커 행을 확인했다. 종료된 오케스트레이터의 요청은 거절됐으며 worktree는 남았다.
+
+Codex CLI 0.172.0을 사용한 별도 임시 세션에서 새 저장소를 신뢰하도록 확인한 뒤 같은 실행 경로로 모델 응답을 받았다. 오케스트레이터는 `codex/runtime-proof` 브랜치와 worktree를 생성하고 Sol 워커를 열었다. 워커는 worktree에 `worker-proof.txt`를 작성했다. 원래 저장소에는 해당 파일이 생성되지 않았다.
+
+Zellij 0.46.1은 소켓 파일에 세션 ID를 사용한다. 호스트는 Zellij의 세션 인덱스를 읽기 전용으로 조회해 현재 이름을 얻고, 기존 세션은 소켓 이름으로 확인한다. [Zellij 세션 저장 문서](https://zellij.dev/documentation/session-resurrection)
+
+`bash scripts/check.sh`를 통과했다. host와 WASM을 빌드·설치한 뒤 `zellij-agent-dashboard` 세션의 collector를 reload했다. plugin ID 0에서 스냅샷 응답과 poll 1→2 증가를 확인했다. 당시 열린 대시보드는 없었다.

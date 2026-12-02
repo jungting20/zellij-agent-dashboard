@@ -18,7 +18,8 @@ pub struct Inventory {
 
 pub fn env_value(command: &str, key: &str) -> Option<String> {
     let needle = format!(" {key}=");
-    let start = command.find(&needle)? + needle.len();
+    // ps appends the environment after argv, which can contain prompt text.
+    let start = command.rfind(&needle)? + needle.len();
     let rest = &command[start..];
     let end = rest
         .char_indices()

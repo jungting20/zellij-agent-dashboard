@@ -1,13 +1,13 @@
 use crate::{
     command::{self, CommandSpec},
     host::{pane_id, pane_number, HostDependencies},
-    panes, process,
+    orchestration, panes, process,
     repository::now_ms,
     terminal::{NewPane, SessionId},
 };
 use dashboard_core::{
-    Action, ActionRequest, ActionResult, Agent, Catalog, Identity, LaunchInfo, Liveness,
-    RequestState, StateSignal,
+    Action, ActionRequest, ActionResult, Agent, Catalog, CodexWorkerModel, Identity, LaunchInfo,
+    Liveness, RequestState, StateSignal,
 };
 use std::{
     env, fs,
@@ -257,6 +257,19 @@ struct LaunchTarget<'a> {
     directory: &'a str,
     tool: &'a str,
     parent: Option<&'a Identity>,
+    mode: LaunchMode<'a>,
+}
+
+enum LaunchMode<'a> {
+    Standard,
+    Orchestrator {
+        state: &'a Path,
+        origin: u32,
+    },
+    Worker {
+        model: CodexWorkerModel,
+        prompt: &'a str,
+    },
 }
 
 fn launch(
@@ -271,6 +284,7 @@ fn launch(
         directory,
         tool,
         parent,
+        mode,
     } = target;
     let path = cwd(directory)?;
     let (_, name, flags) = TOOLS
@@ -291,17 +305,46 @@ fn launch(
             true,
             Duration::from_millis(1200),
         )?;
+        let reference = match mode {
+            LaunchMode::Standard => None,
+            LaunchMode::Orchestrator { origin, .. } => Some(origin),
+            LaunchMode::Worker { .. } => parent.map(|p| p.pane_id),
+        };
         if !panes.iter().any(|pane| {
             pane.tab_id == Some(tab)
-                && pane
-                    .cwd
-                    .as_deref()
-                    .and_then(|p| fs::canonicalize(p).ok())
-                    .as_ref()
-                    == Some(&path)
+                && match reference {
+                    Some(id) => pane.id == pane_id(id),
+                    None => {
+                        pane.cwd
+                            .as_deref()
+                            .and_then(|p| fs::canonicalize(p).ok())
+                            .as_ref()
+                            == Some(&path)
+                    }
+                }
         }) {
             return Err("실행 대상 탭의 작업 경로가 변경되었습니다. 다시 시도하세요".into());
         }
+    }
+    let orchestrator = matches!(mode, LaunchMode::Orchestrator { .. });
+    let marker = format!("ZAD_LAUNCH_ID={}", request.request_id);
+    let mut args = vec![marker.into(), exe.into_os_string()];
+    args.extend(flags.iter().map(std::ffi::OsString::from));
+    let (model, prompt) = match mode {
+        LaunchMode::Standard => (None, String::new()),
+        LaunchMode::Orchestrator { state, .. } => (
+            Some(CodexWorkerModel::Sol),
+            orchestration::prompt(state, &request.request_id)?,
+        ),
+        LaunchMode::Worker { model, prompt } => (Some(model), prompt.into()),
+    };
+    if let Some(model) = model {
+        args.extend([
+            "--model".into(),
+            orchestration::codex_model(model).into(),
+            "--".into(),
+            prompt.into(),
+        ]);
     }
     let directory = path.to_string_lossy().to_string();
     {
@@ -316,20 +359,23 @@ fn launch(
                 tool: tool.into(),
                 pane_id: None,
                 agent_id: None,
+                orchestrator,
             },
         )?;
         locked.commit()?;
     }
-    let marker = format!("ZAD_LAUNCH_ID={}", request.request_id);
-    let mut args = vec![marker.into(), exe.into_os_string()];
-    args.extend(flags.iter().map(std::ffi::OsString::from));
+    let label = if orchestrator {
+        "Codex 오케스트레이터"
+    } else {
+        tool
+    };
     let pane = pane_number(&deps.terminal.new_pane(
         &SessionId(session.into()),
         &NewPane {
             tab_id,
             cwd: path.clone(),
             title: format!(
-                "{tool} · {}",
+                "{label} · {}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ),
             no_focus: true,
@@ -343,7 +389,7 @@ fn launch(
     locked.store.record_launch_pane(&request.request_id, pane)?;
     locked.store.remember_directory(&directory);
     locked.commit()?;
-    Ok((format!("{tool} 실행 완료"), Some(pane), directory))
+    Ok((format!("{label} 실행 완료"), Some(pane), directory))
 }
 
 pub(crate) fn send(target: &Identity, text: &str, deps: &HostDependencies) -> Result<(), String> {
@@ -430,6 +476,99 @@ fn execute(
             locked.commit()?;
             Ok(("pane 종료 완료".into(), None, String::new()))
         }
+        Action::Orchestrate { session, origin } => {
+            let inventory = process::inventory(deps.runner)?;
+            let epoch = inventory
+                .epochs
+                .get(session)
+                .ok_or("Zellij session no longer exists")?;
+            let panes = deps.terminal.list_panes(
+                &SessionId(session.clone()),
+                true,
+                Duration::from_millis(1200),
+            )?;
+            let origin_pane = panes
+                .iter()
+                .find(|pane| pane.id == pane_id(*origin))
+                .ok_or("오케스트레이터의 기준 pane을 찾을 수 없습니다")?;
+            let directory = origin_pane
+                .cwd
+                .as_deref()
+                .ok_or("기준 pane의 작업 경로가 없습니다")?;
+            let root = git(
+                Path::new(directory),
+                &["rev-parse", "--show-toplevel"],
+                deps,
+            )?;
+            let tab = origin_pane
+                .tab_id
+                .ok_or("기준 pane의 탭을 찾을 수 없습니다")?;
+            launch(
+                request,
+                LaunchTarget {
+                    tab_id: Some(tab),
+                    session,
+                    epoch,
+                    directory: &root,
+                    tool: "codex",
+                    parent: None,
+                    mode: LaunchMode::Orchestrator {
+                        state: dir,
+                        origin: *origin,
+                    },
+                },
+                deps,
+            )
+        }
+        Action::SpawnWorker {
+            parent,
+            model,
+            cwd: directory,
+            prompt,
+        } => {
+            dashboard_core::validate_instruction(prompt)?;
+            let agent = checked(parent, deps)?;
+            if !agent.orchestrator {
+                return Err("워커는 Codex 오케스트레이터에만 연결할 수 있습니다".into());
+            }
+            let path = cwd(directory)?;
+            let parent_path = cwd(&agent.cwd)?;
+            let common_dir = |path: &Path| {
+                git(
+                    path,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    deps,
+                )
+            };
+            let worker_common = common_dir(&path)?;
+            if path == parent_path
+                || worker_common != common_dir(&parent_path)?
+                || worker_common == git(&path, &["rev-parse", "--absolute-git-dir"], deps)?
+                || path != cwd(&git(&path, &["rev-parse", "--show-toplevel"], deps)?)?
+            {
+                return Err("같은 저장소에 생성한 Git worktree의 루트 경로를 지정하세요".into());
+            }
+            let tab = agent
+                .pane
+                .tab_id
+                .ok_or("오케스트레이터 탭을 찾을 수 없습니다")?;
+            launch(
+                request,
+                LaunchTarget {
+                    tab_id: Some(tab),
+                    session: &parent.session_name,
+                    epoch: &parent.session_epoch,
+                    directory,
+                    tool: "codex",
+                    parent: Some(parent),
+                    mode: LaunchMode::Worker {
+                        model: *model,
+                        prompt,
+                    },
+                },
+                deps,
+            )
+        }
         Action::Launch {
             session,
             epoch,
@@ -491,6 +630,7 @@ fn execute(
                     directory: cwd,
                     tool,
                     parent: None,
+                    mode: LaunchMode::Standard,
                 },
                 deps,
             )
@@ -556,6 +696,7 @@ fn execute(
                     directory: &path.to_string_lossy(),
                     tool,
                     parent: Some(parent),
+                    mode: LaunchMode::Standard,
                 },
                 deps,
             )
@@ -732,8 +873,10 @@ pub fn action(
             Some(path),
         )?,
         Err(error) => {
-            let launch_not_started = matches!(request.action, Action::Launch { .. })
-                && !locked.store.launches.contains_key(&request.request_id);
+            let launch_not_started = matches!(
+                request.action,
+                Action::Launch { .. } | Action::Orchestrate { .. } | Action::SpawnWorker { .. }
+            ) && !locked.store.launches.contains_key(&request.request_id);
             let state = if matches!(
                 request.action,
                 Action::Alias { .. } | Action::CancelQueued { .. } | Action::ResumeQueue { .. }

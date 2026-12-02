@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -92,6 +93,7 @@ def main():
     parser.add_argument("--add-menu-only", action="store_true", help="check Add popup, tags and keyboard launch only")
     parser.add_argument("--editor-only", action="store_true", help="check cross-session prompt editor and restored draft")
     parser.add_argument("--navigation-only", action="store_true", help="check next and previous pane history")
+    parser.add_argument("--orchestration-only", action="store_true", help="check Codex orchestration with a fixture")
     args = parser.parse_args()
     zellij = shutil.which("zellij")
     assert zellij, "zellij is required"
@@ -343,7 +345,7 @@ load_plugins {{
         call(first, "action", "close-pane", "--pane-id", pane)
         before = max(p["polls"] for p in ping(first))
         wait_for("collector survives dashboard pane close", lambda: max(p["polls"] for p in ping(first)) > before)
-        if not args.navigation_only:
+        if not (args.navigation_only or args.orchestration_only):
             clients.append(Client([zellij, "attach", first], directory))
             wait_for("collector with two attached clients", lambda: any(p["permissions"] for p in ping(first)))
 
@@ -383,6 +385,86 @@ fn main() {
         def discovered():
             return [a for a in host_call("snapshot")["agents"] if a["identity"]["session_name"] in sessions and a["tool"] == "codex"]
         rows = wait_for("discovery across two sessions including spaces", lambda: discovered() if len(discovered()) == 2 else None)
+        if args.orchestration_only:
+            project = directory / "orchestration project"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid", "commit", "-qm", "base",
+                            "--allow-empty"], check=True)
+            origin = call(first, "action", "new-pane", "--cwd", str(project), "--", "/bin/sh").strip()
+            call(first, "action", "focus-pane-id", origin)
+
+            def open_orchestration_dashboard():
+                plugin = call(first, "plugin", "--floating", "--configuration",
+                              f"mode=dashboard,{base_config}", "--width", "90%", "--height", "90%",
+                              "--", f"file:{wasm}").strip()
+                wait_for("orchestration dashboard loaded", lambda: any(
+                    p["permissions"] and p["revision"] is not None and f'plugin_{p["plugin_id"]}' == plugin
+                    for p in ping(first, "dashboard")))
+                return plugin
+
+            open_orchestration_dashboard()
+            os.write(clients[0].fd, b"o")
+            parent = wait_for("o launches a discoverable orchestration pane", lambda: next(
+                (a for a in discovered() if a.get("orchestrator") and a["pane"]["presence"] == "present"),
+                None))
+            parent_pane = f'terminal_{parent["identity"]["pane_id"]}'
+            assert parent["identity"]["session_name"] == first
+            assert parent["cwd"] == str(project.resolve())
+            wait_for("o focuses the orchestration pane", lambda: parent_pane in
+                     call(first, "action", "list-clients"))
+            arguments = wait_for("orchestration fixture receives its initial prompt",
+                                 lambda: (project / "launch-args.log").read_text())
+            assert "--model\ngpt-6.2-sol\n--\n너는 Zellij 대시보드" in arguments
+            assert "codex/<슬러그>" in arguments and "워커를 폴링하지" in arguments
+            prefix = shlex.split(next(line for line in arguments.splitlines() if line.startswith("'")))
+            worker_path = directory / f"{project.name}-wt" / "fixture"
+            worker_path.parent.mkdir()
+            subprocess.run(["git", "-C", str(project), "worktree", "add", "-qb", "codex/fixture",
+                            str(worker_path), "HEAD"], check=True)
+            worker_prompt = "첫 줄 with 'quotes' and \"double quotes\"\n둘째 줄 $(literal) ZAD_LAUNCH_ID=not-the-launch"
+            worker_args = [*prefix, "--model", "astra", "--cwd", str(worker_path), "--prompt", worker_prompt]
+            worker_environment = os.environ.copy()
+            worker_environment["PATH"] = str(directory) + os.pathsep + worker_environment.get("PATH", "")
+            invalid = subprocess.run([*prefix, "--model", "sol", "--cwd", str(project),
+                                      "--prompt", "hook"], env=worker_environment, capture_output=True, text=True)
+            assert invalid.returncode == 1 and "Git worktree" in invalid.stderr, invalid
+            worker = json.loads(subprocess.check_output(worker_args, env=worker_environment, text=True))
+            assert worker["state"] == "succeeded"
+            worker_id = worker["pane_id"]
+            child = wait_for("worker is associated with the orchestration generation", lambda: next(
+                (a for a in discovered() if a["identity"]["session_name"] == first
+                 and a["identity"]["pane_id"] == worker_id
+                 and a["pane"]["presence"] == "present"
+                 and a["parent_id"] == parent["identity"]["agent_id"]), None))
+            assert parent["pane"]["tab_id"] == child["pane"]["tab_id"]
+            assert (worker_path / "launch-args.log").read_text().endswith(
+                "--model\ngpt-6.2-astra\n--\n" + worker_prompt)
+            assert parent_pane in call(first, "action", "list-clients")
+            call(first, "action", "start-or-reload-plugin", f"file:{wasm}",
+                 "--configuration", f"mode=collector,{base_config}")
+            wait_for("collector responds after orchestration reload", lambda: any(
+                p["permissions"] for p in ping(first)))
+            clients[0].capture = ""
+            open_orchestration_dashboard()
+            os.write(clients[0].fd, f"/{first}\r".encode())
+            wait_for("dashboard isolates the orchestration session", lambda: any(
+                p["query"] == first for p in ping(first, "dashboard")))
+
+            def hierarchy_rendered():
+                terminal = ANSI.sub("", clients[0].capture)
+                return "ORCH orchestration project" in terminal and "↳ fixture" in terminal
+
+            wait_for("dashboard renders the ORCH marker and its indented worker after reload", hierarchy_rendered)
+            call(first, "action", "close-pane", "--pane-id", parent_pane)
+            rejected = subprocess.run(worker_args, capture_output=True, text=True)
+            assert rejected.returncode == 1 and "pane" in rejected.stderr, rejected
+            assert worker_path.is_dir()
+            print("PASS stale orchestration launch rejected without deleting the worktree", flush=True)
+            (directory / "result.json").write_text(json.dumps({"passed": True, "orchestration": True}, indent=2))
+            print(f"Artifacts: {directory}", flush=True)
+            return
         if args.navigation_only:
             def focused(session):
                 return [line.split()[1] for line in call(session, "action", "list-clients").splitlines()

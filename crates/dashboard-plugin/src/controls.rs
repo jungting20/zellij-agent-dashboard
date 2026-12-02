@@ -702,6 +702,16 @@ impl Dashboard {
                 }
                 self.active_request = None;
                 self.message = result.message.clone();
+                if kind != "history-result"
+                    && matches!(result.request.action, Action::Orchestrate { .. })
+                    && result.state == RequestState::Succeeded
+                {
+                    if let Some(pane) = result.pane_id {
+                        focus_terminal_pane(pane, true, false);
+                        close_self();
+                        return;
+                    }
+                }
                 if matches!(result.request.action, Action::Editor { .. })
                     && result.state == RequestState::Succeeded
                 {

@@ -28,6 +28,16 @@ pub enum Action {
         target: Identity,
         alias: String,
     },
+    Orchestrate {
+        session: String,
+        origin: u32,
+    },
+    SpawnWorker {
+        parent: Identity,
+        model: CodexWorkerModel,
+        cwd: String,
+        prompt: String,
+    },
     Launch {
         session: String,
         epoch: String,
@@ -67,8 +77,9 @@ pub enum Action {
 impl Action {
     pub fn target(&self) -> Option<&Identity> {
         match self {
-            Self::Launch { .. } => None,
-            Self::Worktree { parent, .. }
+            Self::Launch { .. } | Self::Orchestrate { .. } => None,
+            Self::SpawnWorker { parent, .. }
+            | Self::Worktree { parent, .. }
             | Self::ShellChildren { parent, .. }
             | Self::Merge { parent, .. } => Some(parent),
             Self::Input { target, .. }
@@ -81,6 +92,13 @@ impl Action {
             | Self::Editor { target, .. } => Some(target),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexWorkerModel {
+    Sol,
+    Astra,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +124,8 @@ pub struct ActionResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchInfo {
+    #[serde(default)]
+    pub orchestrator: bool,
     pub parent_id: Option<String>,
     pub session: String,
     pub epoch: String,
@@ -198,6 +218,40 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn orchestration_actions_use_snake_case_and_expected_targets() {
+        let action = Action::Orchestrate {
+            session: "dev".into(),
+            origin: 7,
+        };
+        assert!(action.target().is_none());
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            serde_json::json!({
+                "kind": "orchestrate", "session": "dev", "origin": 7
+            })
+        );
+        for (model, value) in [
+            (CodexWorkerModel::Sol, "sol"),
+            (CodexWorkerModel::Astra, "astra"),
+        ] {
+            assert_eq!(serde_json::to_value(model).unwrap(), value);
+            let action: Action = serde_json::from_value(serde_json::json!({
+                "kind": "spawn_worker", "model": value, "cwd": "/tmp", "prompt": "work",
+                "parent": { "agent_id": "agent", "session_name": "dev", "session_epoch": "e",
+                    "pane_id": 7, "incarnation_id": "run", "pid": 20, "process_started": "start" }
+            }))
+            .unwrap();
+            assert_eq!(action.target().unwrap().agent_id, "agent");
+        }
+        let launch: LaunchInfo = serde_json::from_value(serde_json::json!({
+            "parent_id": null, "session": "dev", "epoch": "e", "cwd": "/tmp", "tool": "codex",
+            "pane_id": null, "agent_id": null
+        }))
+        .unwrap();
+        assert!(!launch.orchestrator);
+    }
+
     #[test]
     fn legacy_editor_request_keeps_payload_and_duplicate_claim() {
         let payload = serde_json::json!({

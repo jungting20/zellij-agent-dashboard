@@ -333,9 +333,9 @@ impl View {
         let footer = vec![
             Line::color(rule, color, false),
             Line::plain(if width >= 75 {
-                "Tab working h/l 영역 p 지시 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Space pin d 종료 Enter 이동 b 이전 R 갱신 q 닫기"
+                "Tab working h/l 영역 p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Space pin d 종료 Enter 이동 b 이전 R 갱신 q 닫기"
             } else {
-                "Tab working h/l 영역 e Neovim Space pin Enter 이동 b 이전 / 검색 q quit"
+                "Tab working h/l 영역 e Neovim o 오케스트레이션 Space pin Enter 이동 b 이전 / 검색 q quit"
             }),
         ];
         if height < 3 {
@@ -526,8 +526,9 @@ impl View {
             "  ".into()
         };
         let mut project = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             child_label(snapshot, agent),
+            if agent.orchestrator { "ORCH " } else { "" },
             if agent.alias.is_empty() {
                 String::new()
             } else {
@@ -867,6 +868,29 @@ mod tests {
             agent.pane.observed_at_ms = 1000;
         }
         store.snapshot(1000)
+    }
+
+    #[test]
+    fn orchestrator_label_preserves_child_and_alias_prefix() {
+        let mut snapshot = populated();
+        let parent = snapshot.agents[0].identity.agent_id.clone();
+        snapshot.agents[1].parent_id = Some(parent);
+        snapshot.agents[1].orchestrator = true;
+        snapshot.agents[1].alias = "lead".into();
+        let agent = &snapshot.agents[1];
+        let row = View::default()
+            .agent_row(&snapshot, agent, 120, 1, false)
+            .text();
+        assert!(row.contains(&format!(
+            "{}ORCH [lead] {}",
+            child_label(&snapshot, agent),
+            agent.project()
+        )));
+        snapshot.agents[1].orchestrator = false;
+        assert!(!View::default()
+            .agent_row(&snapshot, &snapshot.agents[1], 120, 1, false)
+            .text()
+            .contains("ORCH"));
     }
 
     #[test]

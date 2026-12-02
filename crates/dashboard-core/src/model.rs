@@ -75,6 +75,8 @@ impl Identity {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     #[serde(default)]
+    pub orchestrator: bool,
+    #[serde(default)]
     pub status_source: StatusSource,
     #[serde(default)]
     pub has_draft: bool,
@@ -670,6 +672,25 @@ impl Store {
                 self.changes.agents.insert(agent.identity.agent_id.clone());
             }
         }
+        if !renamed.is_empty() {
+            for (id, launch) in &mut self.data.launches {
+                if let Some(agent_id) = launch.agent_id.as_mut() {
+                    if let Some(new_id) = renamed.get(agent_id) {
+                        agent_id.clone_from(new_id);
+                        launch
+                            .session
+                            .clone_from(&self.data.agents[new_id].identity.session_name);
+                        self.changes.launches.insert(id.clone());
+                    }
+                }
+                if let Some(parent_id) = launch.parent_id.as_mut() {
+                    if let Some(new_id) = renamed.get(parent_id) {
+                        parent_id.clone_from(new_id);
+                        self.changes.launches.insert(id.clone());
+                    }
+                }
+            }
+        }
         for agent in self.data.agents.values_mut() {
             let next = if !agent.ended && found.iter().any(|p| p.identity == agent.identity) {
                 Liveness::Live
@@ -715,6 +736,7 @@ impl Store {
                     last_event_id: String::new(),
                     ended: false,
                     pinned: false,
+                    orchestrator: false,
                     alias: String::new(),
                     parent_id: None,
                     pane: PaneInfo::default(),

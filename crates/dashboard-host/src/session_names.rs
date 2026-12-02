@@ -1,6 +1,9 @@
 //! Resolve renamed Zellij sockets by their peer PID, never by pane IDs or titles.
 use crate::process::Process;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default)]
 pub struct SessionResolution {
@@ -9,6 +12,39 @@ pub struct SessionResolution {
 }
 
 pub fn current_sessions(processes: &[Process]) -> SessionResolution {
+    let index = session_index_path()
+        .and_then(|path| index_names(&path).ok())
+        .unwrap_or_default();
+    current_sessions_with_index(processes, &index)
+}
+
+fn session_index_path() -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let cache = if cfg!(target_os = "macos") {
+        home()?.join("Library/Caches/org.Zellij-Contributors.Zellij")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home().map(|path| path.join(".cache")))?
+            .join("zellij")
+    };
+    Some(cache.join("contract_version_1/session_index.sqlite"))
+}
+
+fn index_names(path: &Path) -> rusqlite::Result<BTreeMap<String, String>> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_millis(100))?;
+    let mut statement = db.prepare("SELECT id, name FROM sessions WHERE id IS NOT NULL")?;
+    let names = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    names.collect()
+}
+
+fn current_sessions_with_index(
+    processes: &[Process],
+    names_by_id: &BTreeMap<String, String>,
+) -> SessionResolution {
     let sockets: BTreeMap<_, _> = processes
         .iter()
         .filter_map(|process| {
@@ -33,8 +69,12 @@ pub fn current_sessions(processes: &[Process]) -> SessionResolution {
                 continue;
             };
             if sockets.contains_key(&pid) {
-                if let Some(name) = entry.file_name().to_str() {
-                    resolution.names.insert(pid, name.to_owned());
+                if let Some(id) = entry.file_name().to_str() {
+                    let name = names_by_id
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.to_owned());
+                    resolution.names.insert(pid, name);
                 }
             }
         }
@@ -137,5 +177,29 @@ mod tests {
             "새 세션"
         );
         drop(listener);
+    }
+
+    #[test]
+    fn stable_socket_id_uses_the_current_name_from_the_zellij_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("3f9a1c07b2de");
+        let path = directory.path().join("session_index.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT, name TEXT);
+             INSERT INTO sessions VALUES ('3f9a1c07b2de', 'new session');",
+        )
+        .unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let pid = std::process::id();
+        let processes = [Process {
+            pid,
+            ppid: 1,
+            started: "now".into(),
+            command: format!("zellij --server {}", socket.display()),
+        }];
+        let index = index_names(&path).unwrap();
+        let result = current_sessions_with_index(&processes, &index);
+        assert_eq!(result.names.get(&pid).unwrap(), "new session");
     }
 }

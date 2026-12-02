@@ -59,6 +59,8 @@ CLI에서는 `bash scripts/open-dashboard.sh SESSION_NAME`으로 같은 동작�
 
 대시보드에서 `Enter`로 이동하면 대상 실행을 다시 확인한 뒤 에이전트 pane으로 이동하고 대시보드 pane을 닫는다. 대상 확인에 실패하면 대시보드를 유지하고 오류를 표시한다. collector는 계속 동작하며 `Alt q`로 대시보드를 다시 열 수 있다.
 
+Git 저장소의 터미널 위에서 대시보드를 열고 `o`를 누르면 같은 탭에 Codex 오케스트레이터가 열린다. 오케스트레이터에 작업을 맡기면 `sol` 또는 `astra`를 선택하고 `codex/<슬러그>` 브랜치와 `../<저장소명>-wt/<슬러그>` worktree를 만든다. 워커는 그 worktree에서 작업을 시작한다. 대시보드를 다시 열면 오케스트레이터에 `ORCH` 표시가 붙고 아래에 워커가 `↳`로 표시된다.
+
 세션 이름을 변경하면 macOS/Linux 호스트가 현재 Unix socket의 서버 PID를 확인해 새 이름으로 수집·이동한다. 기존 프로세스의 환경변수와 서버 argv에는 옛 이름이 남으므로 프로세스의 서버 조상과 함께 확인한다. 같은 실행의 작업 상태, 감지 출처, 고정·별칭은 유지하며 이전 이름의 조작 대상은 거절한다. 상태 파일 형식 변경은 없고, 기존 설치본에서 옛 이름이 남았다면 새 host 설치 후 collector 갱신과 대시보드 `R` 또는 재열기로 복구한다.
 
 `e`는 선택한 에이전트 pane의 현재 폴더에서 `nvim .`을 실행한다. Neovim은 대시보드가 있는 세션의 새 floating pane에 열리며 종료하면 대시보드로 돌아온다. 실행 환경의 PATH에 `nvim`이 필요하다.
@@ -132,6 +134,7 @@ Claude, Codex, Cursor CLI(`agent`), Gemini(`agy`/`gemini`), Hermes와 Pi(`pi` �
 ./scripts/check.sh
 python3 scripts/smoke.py
 python3 scripts/smoke.py --navigation-only
+python3 scripts/smoke.py --orchestration-only
 python3 scripts/smoke.py --portable-paths
 python3 scripts/smoke.py --real-claude
 ```

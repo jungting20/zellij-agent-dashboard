@@ -122,6 +122,7 @@ impl Store {
             && launch.agent_id.as_ref() == Some(&target.agent_id)
             && agent.parent_id == launch.parent_id
             && agent.cwd == launch.cwd
+            && agent.orchestrator == launch.orchestrator
         {
             return false;
         }
@@ -131,6 +132,7 @@ impl Store {
         launch.agent_id = Some(target.agent_id.clone());
         agent.parent_id.clone_from(&launch.parent_id);
         agent.cwd.clone_from(&launch.cwd);
+        agent.orchestrator = launch.orchestrator;
         self.data.revision += 1;
         self.changes.metadata = true;
         true
@@ -338,6 +340,7 @@ mod tests {
             .record_launch(
                 "launch",
                 LaunchInfo {
+                    orchestrator: true,
                     parent_id: Some("parent".into()),
                     session: "dev".into(),
                     epoch: "server".into(),
@@ -352,6 +355,15 @@ mod tests {
         old.session_epoch = "old-server".into();
         assert!(!store.associate_launch(&old, "launch"));
         assert!(store.associate_launch(&target, "launch"));
+        assert!(store.agents[&target.agent_id].orchestrator);
+        let restored: Store =
+            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert!(restored.agents[&target.agent_id].orchestrator);
+        assert!(restored.launches["launch"].orchestrator);
+        let mut legacy = serde_json::to_value(&store.agents[&target.agent_id]).unwrap();
+        legacy.as_object_mut().unwrap().remove("orchestrator");
+        let legacy: crate::Agent = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.orchestrator);
         let revision = store.revision;
         assert!(!store.associate_launch(&target, "launch"));
         assert_eq!(store.revision, revision);

@@ -6,6 +6,7 @@ mod host;
 mod instruction_queue;
 mod legacy_json;
 mod navigation;
+mod orchestration;
 mod panes;
 mod process;
 mod repository;
@@ -25,7 +26,12 @@ use std::{
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let is_hook = args.iter().any(|s| s == "hook");
+    let command_index = if args.first().is_some_and(|arg| arg == "--state-dir") {
+        2
+    } else {
+        0
+    };
+    let is_hook = args.get(command_index).is_some_and(|arg| arg == "hook");
     let runner = command::SystemCommandRunner;
     let terminal = zellij::ZellijCli::new("zellij", &runner);
     if let Err(error) = run(args, &terminal, &runner) {
@@ -137,6 +143,14 @@ fn run(
                 .map_err(|e| e.to_string())?;
             json(&actions::action(&dir, request, deps)?)
         }
+        "spawn-worker" => {
+            let request = orchestration::worker_request(&args[1..], deps)?;
+            let result = actions::action(&dir, request, deps)?;
+            if result.state != dashboard_core::RequestState::Succeeded {
+                return Err(result.message);
+            }
+            json(&result)
+        }
         "result" => json(&actions::result(
             deps.repository,
             args.get(1).ok_or("result requires request ID")?,
@@ -146,7 +160,7 @@ fn run(
             deps,
         )?),
         "help" | "--help" => {
-            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|preview ID|hook --tool claude|hook-config>");
+            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH --prompt TEXT|hook --tool claude|hook-config>");
             Ok(())
         }
         "hook-config" => json(&hooks::claude_config(

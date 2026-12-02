@@ -346,6 +346,16 @@ fi"#,
             }
             BareKey::Char('a') => self.open_menu(MenuKind::Add),
             BareKey::Char('n') => self.open_menu(MenuKind::Recent),
+            BareKey::Char('o') if self.permissions && key.key_modifiers.is_empty() => {
+                if let Some(origin) = self.dashboard_origin {
+                    self.submit(dashboard_core::Action::Orchestrate {
+                        session: self.view.source_session.clone(),
+                        origin,
+                    });
+                } else {
+                    self.message = "현재 탭의 기준 pane을 찾을 수 없습니다".into();
+                }
+            }
             BareKey::Char('g') => self.open_menu(MenuKind::Worktree),
             BareKey::Char('m') => self.open_merge(),
             BareKey::Char('u') => self.open_menu(MenuKind::Requests),

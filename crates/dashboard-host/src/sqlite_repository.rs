@@ -516,6 +516,7 @@ mod tests {
             .record_launch(
                 "pending",
                 LaunchInfo {
+                    orchestrator: false,
                     parent_id: Some(id),
                     session: "dev".into(),
                     epoch: "epoch".into(),
