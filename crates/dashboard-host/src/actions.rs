@@ -198,66 +198,33 @@ pub(crate) fn git(
     Ok(String::from_utf8_lossy(&bytes).trim().into())
 }
 
-fn choose_launch_tab(
-    matches: std::collections::BTreeSet<(String, u32)>,
-    preferred_session: &str,
-) -> Result<Option<(String, u32)>, String> {
-    let preferred: Vec<_> = matches
-        .iter()
-        .filter(|(s, _)| s == preferred_session)
-        .cloned()
-        .collect();
-    let candidates: Vec<_> = if preferred.is_empty() {
-        matches.into_iter().collect()
-    } else {
-        preferred
-    };
-    match candidates.as_slice() {
-        [target] => Ok(Some(target.clone())),
-        [] => Ok(None),
-        _ => Err("선택한 경로가 여러 Zellij 탭에 열려 있어 실행 대상을 결정할 수 없습니다".into()),
-    }
-}
-
 fn find_launch_tab<'a>(
     sessions: impl Iterator<Item = &'a str>,
     preferred_session: &'a str,
     path: &Path,
     terminal: &dyn crate::terminal::TerminalHost,
-    session_only: bool,
 ) -> Result<Option<(String, u32)>, String> {
-    let mut matches = std::collections::BTreeSet::new();
-    // A match in the requesting session takes precedence, so unrelated
-    // sessions must not prevent a launch there.
     for name in
         std::iter::once(preferred_session).chain(sessions.filter(|name| *name != preferred_session))
     {
         let panes = terminal
             .list_panes(&SessionId(name.into()), true, Duration::from_millis(1200))
             .map_err(|error| format!("Zellij 세션 {name:?}의 실행 대상 조회 실패: {error}"))?;
-        for pane in panes {
-            if pane
+        let matching_tab = panes.into_iter().find_map(|pane| {
+            let tab = pane.tab_id?;
+            let matches = pane
                 .cwd
                 .as_deref()
                 .and_then(|p| fs::canonicalize(p).ok())
                 .as_deref()
-                == Some(path)
-            {
-                if let Some(tab) = pane.tab_id {
-                    matches.insert((name.into(), tab));
-                    if session_only {
-                        break;
-                    }
-                }
-            }
-        }
-        if name == preferred_session && !matches.is_empty() {
-            break;
+                == Some(path);
+            matches.then_some(tab)
+        });
+        if let Some(tab) = matching_tab {
+            return Ok(Some((name.into(), tab)));
         }
     }
-    // Do not ignore failed cross-session queries: they may hide another
-    // matching tab and turn an ambiguous destination into an arbitrary one.
-    choose_launch_tab(matches, preferred_session)
+    Ok(None)
 }
 
 struct LaunchTarget<'a> {
@@ -757,7 +724,6 @@ fn execute(
                 session,
                 &path,
                 deps.terminal,
-                matches!(mode, LaunchMode::Orchestrator { .. }),
             )?;
             let (destination, tab) = match existing {
                 Some((destination, tab)) => (destination, Some(tab)),
@@ -1380,7 +1346,7 @@ mod tests {
         host.routing.set(true);
         let path = fs::canonicalize("/tmp").unwrap();
         assert_eq!(
-            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host, false).unwrap(),
+            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host).unwrap(),
             Some(("dev".into(), 3))
         );
         assert_eq!(*host.calls.borrow(), ["dev"]);
@@ -1389,35 +1355,9 @@ mod tests {
         let missing = tempfile::tempdir().unwrap();
         let path = fs::canonicalize(missing.path()).unwrap();
         let error =
-            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host, false).unwrap_err();
+            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host).unwrap_err();
         assert!(error.contains("broken") && error.contains("invalid JSON response"));
         assert_eq!(*host.calls.borrow(), ["dev", "broken"]);
-    }
-
-    #[test]
-    fn launch_tab_selection_deduplicates_and_rejects_ambiguous_or_missing_destinations() {
-        let matches = [("dev".into(), 3), ("dev".into(), 3), ("other".into(), 7)]
-            .into_iter()
-            .collect();
-        assert_eq!(
-            choose_launch_tab(matches, "dev").unwrap(),
-            Some(("dev".into(), 3))
-        );
-        assert_eq!(
-            choose_launch_tab([("other".into(), 7)].into_iter().collect(), "dev").unwrap(),
-            Some(("other".into(), 7))
-        );
-        assert_eq!(choose_launch_tab(Default::default(), "dev").unwrap(), None);
-        assert!(choose_launch_tab(
-            [("dev".into(), 3), ("dev".into(), 4)].into_iter().collect(),
-            "dev"
-        )
-        .is_err());
-        assert!(choose_launch_tab(
-            [("a".into(), 3), ("b".into(), 4)].into_iter().collect(),
-            "dev"
-        )
-        .is_err());
     }
 
     #[test]

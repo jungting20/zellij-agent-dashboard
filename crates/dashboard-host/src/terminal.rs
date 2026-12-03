@@ -40,6 +40,7 @@ pub trait TerminalHost {
     fn active_sessions(&self) -> Result<Option<std::collections::BTreeSet<String>>, String> {
         Ok(None)
     }
+    /// With `all_tabs`, list panes in tab display order.
     fn list_panes(
         &self,
         session: &SessionId,

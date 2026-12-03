@@ -366,6 +366,8 @@ struct CliPane {
     #[serde(default)]
     tab_id: Option<u32>,
     #[serde(default)]
+    tab_position: Option<u32>,
+    #[serde(default)]
     tab_name: String,
     #[serde(default)]
     title: String,
@@ -430,7 +432,10 @@ impl TerminalHost for ZellijCli<'_> {
             timeout,
             if all_tabs { 1024 * 1024 } else { 128 * 1024 },
         )?;
-        let panes: Vec<CliPane> = parse_panes(session, &bytes)?;
+        let mut panes = parse_panes(session, &bytes)?;
+        if all_tabs {
+            panes.sort_by_key(|p| p.tab_position.unwrap_or(u32::MAX));
+        }
         Ok(panes
             .into_iter()
             .filter(|p| !p.is_plugin)
