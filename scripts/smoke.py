@@ -727,6 +727,9 @@ fn main() {
             destination = sessions[1]
             reference = call(destination, "action", "new-pane", "--cwd", str(project), "--", "/bin/sh").strip()
 
+            call(destination, "action", "write-chars", "--pane-id", reference, "echo ORIGINAL-TAB-ALIVE")
+            call(destination, "action", "write", "--pane-id", reference, "13")
+
             def open_orchestration_dashboard():
                 plugin = call(first, "plugin", "--floating", "--configuration",
                               f"mode=dashboard,{base_config}", "--width", "90%", "--height", "90%",
@@ -749,14 +752,14 @@ fn main() {
             assert parent["cwd"] == str(project.resolve())
             pane_rows = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
             reference_row = next(p for p in pane_rows if p["id"] == int(reference.split("_")[-1]) and not p["is_plugin"])
-            assert parent["pane"]["tab_id"] == reference_row["tab_id"]
+            assert parent["pane"]["tab_id"] != reference_row["tab_id"]
             wait_for("o returns to the dashboard after launch", lambda: any(
                 p["menu"] is None for p in ping(first, "dashboard")))
             def adjacent_log(session, orch_pane):
                 panes = json.loads(call(session, "action", "list-panes", "--json", "--all"))
                 terminals = [p for p in panes if not p["is_plugin"]]
                 orch = next(p for p in terminals if p["id"] == orch_pane)
-                logs = [p for p in terminals if p["title"] == "워커 완료 기록"]
+                logs = [p for p in terminals if p["title"] == "워커 완료 기록" and p["tab_id"] == orch["tab_id"]]
                 if len(logs) == 1:
                     log = logs[0]
                     if (log["tab_id"] == orch["tab_id"] and not log["is_floating"]
@@ -842,21 +845,55 @@ fn main() {
                 return wait_for(f"{branch} worker receives --prompt",
                                 lambda: (worktree / "launch-args.log").read_text())
 
+            prior_workers = {}
+
+            def verify_grid(worker_paths):
+                panes = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
+                tiled = sorted((p for p in panes if not p["is_plugin"] and not p["is_floating"]
+                                and p["tab_id"] == parent["pane"]["tab_id"]),
+                               key=lambda p: (p["pane_y"], p["pane_x"]))
+                assert [p["id"] for p in tiled[:2]] == [parent["identity"]["pane_id"],
+                                                        int(log_pane.split("_")[-1])]
+                assert [Path(p["pane_cwd"]) for p in tiled[2:]] == worker_paths
+                for p in tiled[2:]:
+                    assert prior_workers.setdefault(p["pane_cwd"], p["id"]) == p["id"]
+                positions = [(p["id"], p["pane_x"], p["pane_y"]) for p in tiled]
+                groups = {}
+                for _, x, y in positions:
+                    groups.setdefault(y, []).append(x)
+                assert [len(row) for row in groups.values()] == [2] + [
+                    len(worker_paths[i:i+4]) for i in range(0, len(worker_paths), 4)], positions
+                assert "ORIGINAL-TAB-ALIVE" in call(destination, "action", "dump-screen", "--pane-id", reference)
+                print(f"PASS {destination} tab {parent['pane']['tab_id']} (pane,x,y) {positions}", flush=True)
+
+            verify_grid([worker_path])
             second_worker = spawn_fixture(prefix, "w2")
-            other_reference = call(first, "action", "new-pane", "--no-focus", "--cwd", str(project), "--", "/bin/sh").strip()
-            assert dashboard_pane in call(first, "action", "list-clients")
-            other_request = {"request_id": str(uuid.uuid4()), "action": {"kind": "orchestrate",
-                             "session": first, "origin": int(other_reference.split("_")[-1])}}
-            other = json.loads(subprocess.check_output([str(host), "--state-dir", str(state), "action",
-                               json.dumps(other_request)], env=worker_environment, text=True))
-            assert other["state"] == "succeeded", other
+            os.write(clients[0].fd, b"o")
+            wait_for("o reopens the directory picker", lambda: any(
+                p["menu"] == "OrchestratorDirectory" and not p["menu_busy"] for p in ping(first, "dashboard")))
+            os.write(clients[0].fd, (str(project) + "\r").encode())
+            other = wait_for("same project launches another orchestration", lambda: next(
+                (r for r in host_call("requests") if r["request"]["action"]["kind"] == "launch_orchestrator"
+                 and r["state"] == "succeeded" and r["pane_id"] != parent["identity"]["pane_id"]), None))
             other_log = wait_for("second orchestrator opens its own adjacent Neovim",
-                                 lambda: adjacent_log(first, other["pane_id"]))
+                                 lambda: adjacent_log(destination, other["pane_id"]))
             assert dashboard_pane in call(first, "action", "list-clients")
             other_prefix = shlex.split(next(line for line in (project / "launch-args.log").read_text().splitlines()
                                             if line.startswith("'") and " spawn-worker " in line))
             assert prefix != other_prefix
+            other_tab = next(p["tab_id"] for p in json.loads(call(destination, "action", "list-panes", "--all", "--json"))
+                             if not p["is_plugin"] and p["id"] == other["pane_id"])
+            assert other_tab != parent["pane"]["tab_id"]
+            call(destination, "action", "go-to-tab-by-id", str(other_tab))
             third_worker = spawn_fixture(other_prefix, "w3")
+            paths = [worker_path, worker_path.parent / "w2"]
+            for branch in ("w4", "w5", "w6"):
+                spawn_fixture(prefix, branch)
+                paths.append(worker_path.parent / branch)
+                verify_grid(paths)
+            active = next(t for t in json.loads(call(destination, "action", "list-tabs", "--json")) if t["active"])
+            assert active["tab_id"] == other_tab
+            print(f"PASS destination tab {other_tab} stayed active while workers appeared in tab {parent['pane']['tab_id']}", flush=True)
             logs = list(state.glob("completion-*.log"))
             assert len(logs) == 2 and all(p.read_bytes() == b"" for p in logs)
 
@@ -872,9 +909,9 @@ fn main() {
                 return call(session, "action", "dump-screen", "--pane-id", pane)
             wait_for("both concurrent completions appear in the original Neovim",
                      lambda: all(r in screen(destination, log_pane) for r in records[:2]))
-            wait_for("other orchestrator displays its own completion", lambda: records[2] in screen(first, other_log))
+            wait_for("other orchestrator displays its own completion", lambda: records[2] in screen(destination, other_log))
             assert records[2] not in screen(destination, log_pane)
-            assert all(r not in screen(first, other_log) for r in records[:2])
+            assert all(r not in screen(destination, other_log) for r in records[:2])
             assert sorted(sorted(p.read_text().splitlines()) for p in logs) == sorted([sorted(records[:2]), records[2:]])
             print(f"PASS {sessions}: {records}", flush=True)
             assert parent_pane not in call(destination, "action", "list-clients")

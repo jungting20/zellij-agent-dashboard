@@ -16,8 +16,15 @@ pub struct TerminalPane {
     pub cwd: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub struct OrchestrationSlots {
+    pub tab: u32,
+    pub parent: u32,
+    pub record: u32,
+}
+
 pub struct NewPane {
-    pub right_of: Option<u32>,
+    pub replace: Option<u32>,
     pub tab_id: Option<u32>,
     pub cwd: PathBuf,
     pub title: String,
@@ -48,6 +55,22 @@ pub trait TerminalHost {
     fn write_bytes(&self, session: &SessionId, pane: &PaneId, bytes: &[u8]) -> Result<(), String>;
     fn close_pane(&self, session: &SessionId, pane: &PaneId) -> Result<(), String>;
     fn new_pane(&self, session: &SessionId, options: &NewPane) -> Result<PaneId, String>;
+    fn orchestration_slots(
+        &self,
+        _session: &SessionId,
+        _cwd: &std::path::Path,
+        _name: &str,
+    ) -> Result<OrchestrationSlots, String> {
+        Err("orchestration layouts are unsupported".into())
+    }
+    fn new_worker(
+        &self,
+        session: &SessionId,
+        options: &NewPane,
+        _parent: u32,
+    ) -> Result<PaneId, String> {
+        self.new_pane(session, options)
+    }
     /// Create a project tab, starting a detached session if requested.
     fn create_project_tab(
         &self,
