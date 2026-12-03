@@ -182,7 +182,11 @@ fn cwd(value: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn git(directory: &Path, args: &[&str], deps: &HostDependencies) -> Result<String, String> {
+pub(crate) fn git(
+    directory: &Path,
+    args: &[&str],
+    deps: &HostDependencies,
+) -> Result<String, String> {
     let spec = CommandSpec::new("git", Some(Duration::from_secs(10)), 256 * 1024)
         .args([
             std::ffi::OsString::from("-C"),
@@ -268,6 +272,7 @@ enum LaunchMode<'a> {
         origin: Option<u32>,
     },
     Worker {
+        state: &'a Path,
         model: CodexWorkerModel,
         prompt: &'a str,
     },
@@ -328,6 +333,14 @@ fn launch(
         }
     }
     let orchestrator = matches!(mode, LaunchMode::Orchestrator { .. });
+    let editor = if let LaunchMode::Orchestrator { state, .. } = mode {
+        let nvim = executable("nvim")?;
+        let log = orchestration::log_path(state, &request.request_id);
+        fs::File::create_new(&log).map_err(|e| format!("완료 기록 생성 실패: {e}"))?;
+        Some((nvim, log))
+    } else {
+        None
+    };
     let marker = format!("ZAD_LAUNCH_ID={}", request.request_id);
     let mut args = vec![marker.into(), exe.into_os_string()];
     args.extend(flags.iter().map(std::ffi::OsString::from));
@@ -340,7 +353,14 @@ fn launch(
                 orchestration::prompt(state, &request.request_id)?,
             )
         }
-        LaunchMode::Worker { model, prompt } => (Some(model), orchestration::worker_prompt(prompt)),
+        LaunchMode::Worker {
+            state,
+            model,
+            prompt,
+        } => (
+            Some(model),
+            orchestration::worker_prompt(prompt, state, &request.request_id)?,
+        ),
     };
     if let Some(model) = model {
         args.extend([
@@ -376,6 +396,7 @@ fn launch(
     let pane = pane_number(&deps.terminal.new_pane(
         &SessionId(session.into()),
         &NewPane {
+            right_of: None,
             tab_id,
             cwd: path.clone(),
             title: format!(
@@ -393,6 +414,34 @@ fn launch(
     locked.store.record_launch_pane(&request.request_id, pane)?;
     locked.store.remember_directory(&directory);
     locked.commit()?;
+    if let Some((nvim, log)) = editor {
+        deps.terminal
+            .new_pane(
+                &SessionId(session.into()),
+                &NewPane {
+                    right_of: Some(pane),
+                    tab_id,
+                    cwd: path,
+                    title: "워커 완료 기록".into(),
+                    no_focus: true,
+                    floating: false,
+                    close_on_exit: true,
+                    program: nvim.into_os_string(),
+                    args: vec![
+                        "--clean".into(),
+                        "-n".into(),
+                        "-M".into(),
+                        "--cmd".into(),
+                        "set nomodeline | if exists(\"+messagesopt\") | set messagesopt=wait:0,history:100 | endif".into(),
+                        "-c".into(),
+                        orchestration::FOLLOW_LOG.into(),
+                        "--".into(),
+                        log.into_os_string(),
+                    ],
+                },
+            )
+            .map_err(|e| format!("오케스트레이터 pane {pane} 실행 후 Neovim 열기 실패: {e}"))?;
+    }
     Ok((format!("{label} 실행 완료"), Some(pane), directory))
 }
 
@@ -605,6 +654,7 @@ fn execute(
                     tool: "codex",
                     parent: Some(parent),
                     mode: LaunchMode::Worker {
+                        state: dir,
                         model: *model,
                         prompt,
                     },
@@ -770,6 +820,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.as_ref().unwrap_or(&target.session_name).clone()),
                 &NewPane {
+                    right_of: None,
                     tab_id: None,
                     cwd: agent.cwd.into(),
                     title: "lazygit".into(),
@@ -798,6 +849,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.clone()),
                 &NewPane {
+                    right_of: None,
                     tab_id: None,
                     cwd: pane.cwd.clone().unwrap_or(agent.cwd).into(),
                     title: "Neovim".into(),
@@ -832,6 +884,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.into()),
                 &NewPane {
+                    right_of: None,
                     tab_id: None,
                     cwd: agent.cwd.into(),
                     title: "지시 편집".into(),

@@ -50,7 +50,7 @@ fn read_input() -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > 1024 * 1024 {
-        return Err("hook payload exceeds 1 MiB".into());
+        return Err("stdin exceeds 1 MiB".into());
     }
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
@@ -151,6 +151,13 @@ fn run(
             }
             json(&result)
         }
+        "worker-complete" => orchestration::complete(
+            &dir,
+            args.get(1)
+                .ok_or("worker-complete requires a worker launch ID")?,
+            &read_input()?,
+            deps,
+        ),
         "worker-list" => json(&orchestration::worker_list(&args[1..], deps)?),
         "worker-read" => json(&orchestration::worker_read(&args[1..], deps)?),
         "result" => json(&actions::result(
@@ -162,7 +169,7 @@ fn run(
             deps,
         )?),
         "help" | "--help" => {
-            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|pin-session SESSION_EPOCH true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
+            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|pin-session SESSION_EPOCH true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-complete WORKER_LAUNCH_ID < SUMMARY_FILE|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
             Ok(())
         }
         "hook-config" => json(&hooks::claude_config(
