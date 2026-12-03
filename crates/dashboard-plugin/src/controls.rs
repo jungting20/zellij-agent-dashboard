@@ -1,7 +1,7 @@
 use super::*;
 use dashboard_core::{
     menu::{Menu, MenuKind, TextInput, ALIASES},
-    Action, ActionRequest, ActionResult, Catalog, Identity, RequestState,
+    Action, ActionRequest, ActionResult, Catalog, Identity, OrchestratorTool, RequestState,
 };
 
 impl Dashboard {
@@ -113,7 +113,7 @@ impl Dashboard {
             MenuKind::Close => "선택한 pane을 종료할까요?",
             MenuKind::Alias => "태그",
             MenuKind::Recent => "새 에이전트",
-            MenuKind::OrchestratorDirectory => "새 Codex 오케스트레이터",
+            MenuKind::OrchestratorDirectory => "새 오케스트레이터",
             MenuKind::Worktree => "Worktree",
             MenuKind::Requests => "최근 조작 결과 · 에디터 복원",
             _ => "작업",
@@ -481,38 +481,42 @@ impl Dashboard {
                         self.submit(Action::Alias { target, alias });
                     }
                 }
-                MenuKind::Recent | MenuKind::Tool | MenuKind::OrchestratorDirectory => {
-                    let (directory, tool) = if kind == MenuKind::Tool {
-                        let Some(tool) = chosen else {
-                            return;
-                        };
-                        (menu.directory.clone(), Some(tool))
+                MenuKind::Recent | MenuKind::OrchestratorDirectory => {
+                    let directory = if menu.input.text.starts_with('/') {
+                        menu.input.text.clone()
                     } else {
-                        let directory = if menu.input.text.starts_with('/') {
-                            menu.input.text.clone()
-                        } else {
-                            chosen.unwrap_or_default()
-                        };
-                        if directory.is_empty() {
-                            menu.error = "경로를 입력하거나 선택하세요".into();
-                            return;
+                        chosen.unwrap_or_default()
+                    };
+                    if directory.is_empty() {
+                        menu.error = "경로를 입력하거나 선택하세요".into();
+                        return;
+                    }
+                    menu.directory = directory;
+                    menu.selected = 0;
+                    menu.error.clear();
+                    if kind == MenuKind::Recent {
+                        menu.kind = MenuKind::Tool;
+                        menu.options = menu
+                            .catalog
+                            .tools
+                            .iter()
+                            .map(|t| (t.clone(), t.clone()))
+                            .collect();
+                        if menu.options.is_empty() {
+                            menu.error = "설치된 에이전트가 없습니다".into();
                         }
-                        if kind == MenuKind::Recent {
-                            menu.directory = directory;
-                            menu.kind = MenuKind::Tool;
-                            menu.options = menu
-                                .catalog
-                                .tools
-                                .iter()
-                                .map(|t| (t.clone(), t.clone()))
-                                .collect();
-                            menu.selected = 0;
-                            if menu.options.is_empty() {
-                                menu.error = "설치된 에이전트가 없습니다".into();
-                            }
-                            return;
-                        }
-                        (directory, None)
+                    } else {
+                        menu.kind = MenuKind::OrchestratorTool;
+                        menu.title = "오케스트레이터 도구 선택".into();
+                        menu.options = OrchestratorTool::ALL
+                            .iter()
+                            .map(|tool| (tool.label().into(), tool.id().into()))
+                            .collect();
+                    }
+                }
+                MenuKind::Tool | MenuKind::OrchestratorTool => {
+                    let Some(tool) = chosen else {
+                        return;
                     };
                     let session = if self.view.source_session.is_empty() {
                         target
@@ -532,18 +536,24 @@ impl Dashboard {
                         menu.error = "실행할 Zellij 세션이 없습니다".into();
                         return;
                     };
-                    self.submit(match tool {
-                        Some(tool) => Action::Launch {
+                    let cwd = menu.directory.clone();
+                    self.submit(if kind == MenuKind::Tool {
+                        Action::Launch {
                             session,
                             epoch,
-                            cwd: directory,
+                            cwd,
                             tool,
-                        },
-                        None => Action::LaunchOrchestrator {
+                        }
+                    } else {
+                        let Some(tool) = OrchestratorTool::from_id(&tool) else {
+                            return;
+                        };
+                        Action::LaunchOrchestrator {
                             session,
                             epoch,
-                            cwd: directory,
-                        },
+                            cwd,
+                            tool,
+                        }
                     });
                 }
                 MenuKind::Worktree => match chosen.as_deref() {

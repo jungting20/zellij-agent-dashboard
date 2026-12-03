@@ -6,8 +6,8 @@ use crate::{
     terminal::{NewPane, SessionId},
 };
 use dashboard_core::{
-    Action, ActionRequest, ActionResult, Agent, Catalog, CodexWorkerModel, Identity, LaunchInfo,
-    Liveness, RequestState, StateSignal,
+    Action, ActionRequest, ActionResult, Agent, Catalog, Identity, LaunchInfo, Liveness,
+    OrchestratorTool, RequestState, StateSignal, WorkerModel,
 };
 use std::{
     env, fs,
@@ -278,7 +278,7 @@ enum LaunchMode<'a> {
     },
     Worker {
         state: &'a Path,
-        model: CodexWorkerModel,
+        model: WorkerModel,
         prompt: &'a str,
     },
 }
@@ -368,28 +368,34 @@ fn launch(
     }
     args.push(exe.into_os_string());
     args.extend(flags.iter().map(std::ffi::OsString::from));
-    let (model, prompt) = match mode {
-        LaunchMode::Standard => (None, String::new()),
+    let mut label = tool.to_owned();
+    let invocation = match mode {
+        LaunchMode::Standard => None,
         LaunchMode::Orchestrator { state, .. } => {
-            args.extend(["-c".into(), r#"model_reasoning_effort="medium""#.into()]);
-            (
-                Some(CodexWorkerModel::Astra),
-                orchestration::prompt(state, &request.request_id)?,
-            )
+            let tool =
+                OrchestratorTool::from_id(tool).ok_or("지원하지 않는 오케스트레이터 도구")?;
+            label = format!("{} 오케스트레이터", tool.label());
+            if tool == OrchestratorTool::Codex {
+                args.extend(["-c".into(), r#"model_reasoning_effort="medium""#.into()]);
+            }
+            Some((
+                orchestration::judgment_model(tool),
+                orchestration::prompt(tool, state, &request.request_id)?,
+            ))
         }
         LaunchMode::Worker {
             state,
             model,
             prompt,
-        } => (
-            Some(model),
+        } => Some((
+            model,
             orchestration::worker_prompt(prompt, state, &request.request_id)?,
-        ),
+        )),
     };
-    if let Some(model) = model {
+    if let Some((model, prompt)) = invocation {
         args.extend([
             "--model".into(),
-            orchestration::codex_model(model).into(),
+            orchestration::model_id(model).into(),
             "--".into(),
             prompt.into(),
         ]);
@@ -412,11 +418,6 @@ fn launch(
         )?;
         locked.commit()?;
     }
-    let label = if orchestrator {
-        "Codex 오케스트레이터"
-    } else {
-        tool
-    };
     let session_id = SessionId(session.into());
     let slots = if orchestrator {
         let name = format!(
@@ -665,8 +666,11 @@ fn execute(
             dashboard_core::validate_instruction(prompt)?;
             let agent = checked(parent, deps)?;
             if !agent.orchestrator {
-                return Err("워커는 Codex 오케스트레이터에만 연결할 수 있습니다".into());
+                return Err("워커는 오케스트레이터에만 연결할 수 있습니다".into());
             }
+            let tool = OrchestratorTool::from_id(&agent.tool)
+                .ok_or("지원하지 않는 오케스트레이터 도구")?;
+            orchestration::validate_worker_model(tool, *model)?;
             let path = cwd(directory)?;
             let parent_path = cwd(&agent.cwd)?;
             let common_dir = |path: &Path| {
@@ -695,7 +699,7 @@ fn execute(
                     session: &parent.session_name,
                     epoch: &parent.session_epoch,
                     directory,
-                    tool: "codex",
+                    tool: tool.id(),
                     parent: Some(parent),
                     mode: LaunchMode::Worker {
                         state: dir,
@@ -716,16 +720,18 @@ fn execute(
             session,
             epoch,
             cwd,
+            ..
         } => {
             let (tool, mode) = match &request.action {
                 Action::Launch { tool, .. } => (tool.as_str(), LaunchMode::Standard),
-                _ => (
-                    "codex",
+                Action::LaunchOrchestrator { tool, .. } => (
+                    tool.id(),
                     LaunchMode::Orchestrator {
                         state: dir,
                         origin: None,
                     },
                 ),
+                _ => unreachable!("matched launch action"),
             };
             let path = self::cwd(cwd)?;
             if matches!(mode, LaunchMode::Orchestrator { .. }) {
