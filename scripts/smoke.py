@@ -530,6 +530,13 @@ fn main() {
                         # Give the launch adapters a destination in an owned session.
                         call(first, "action", "new-tab", "--cwd", str(project))
                         if present:
+                            original = wait_for(f"first terminal is in {project}", lambda: terminal_in(project))
+                            call(first, "action", "new-tab", "--cwd", str(project))
+                            duplicate = wait_for(f"second terminal is in {project}", lambda: terminal_in(project))
+                            call(first, "action", "move-tab", "--tab-id", str(duplicate["tab_id"]), "left")
+                            matching_tabs = [p for p in current_panes() if p["id"] in
+                                             (original["id"], duplicate["id"]) and not p["is_plugin"]]
+                            assert min(matching_tabs, key=lambda p: p["tab_position"])["tab_id"] == duplicate["tab_id"]
                             call(first, "action", "go-to-tab", "1")
                             dashboard = call(first, "plugin", "--configuration", f"mode=dashboard,{base_config}",
                                              "--skip-plugin-cache", "--", f"file:{wasm}", cwd=project).strip()
@@ -568,11 +575,21 @@ fn main() {
                         tool_menu = "Tool" if key == "n" else "OrchestratorTool"
                         wait_for(f"{key} opens the tool menu", lambda: dashboard_menu(tool_menu))
                         os.write(clients[0].fd, b"\r")
-                        request = wait_for(f"{key} launches {action} in {project}", lambda: next(
-                            (r for r in host_call("requests") if r["state"] == "succeeded"
-                             and r["request"]["action"]["kind"] == action
-                             and r["request"]["action"]["cwd"] == str(project)), None))
+                        def launch_result():
+                            result = next((r for r in host_call("requests")
+                                           if r["request"]["action"]["kind"] == action
+                                           and r["request"]["action"]["cwd"] == str(project)
+                                           and r["state"] in ("succeeded", "failed")), None)
+                            assert result is None or result["state"] == "succeeded", result
+                            return result
+
+                        request = wait_for(f"{key} launches {action} in {project}", launch_result)
                         wait_for(f"fixture starts in {project}", lambda: (project / "launch-args.log").exists())
+                        if present and key == "n":
+                            launched = next(p for p in current_panes()
+                                            if not p["is_plugin"] and p["id"] == request["pane_id"])
+                            assert launched["tab_id"] == duplicate["tab_id"], launched
+                            print("PASS n launches in the first matching tab after reordering", flush=True)
                         call(first, "action", "close-pane", "--pane-id", f'terminal_{request["pane_id"]}')
                         call(first, "action", "close-pane", "--pane-id", dashboard)
             print(f"PASS directory selection with {wasm} in {first}", flush=True)
