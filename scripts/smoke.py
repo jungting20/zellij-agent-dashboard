@@ -98,7 +98,7 @@ def main():
     parser.add_argument("--session-pins-only", nargs="?", type=Path, metavar="PLUGIN_DIR",
                         const=Path.home() / ".config/zellij/plugins",
                         help="check session pins with the host and WASM installed in PLUGIN_DIR")
-    parser.add_argument("--orchestration-only", action="store_true", help="check Codex orchestration with a fixture")
+    parser.add_argument("--orchestration-only", action="store_true", help="check Codex and Cursor orchestration with fixtures")
     parser.add_argument("--directory-first-only", type=Path, metavar="PLUGIN_DIR",
                         help="check n/o directory selection using the artifacts in PLUGIN_DIR")
     parser.add_argument("--installed", action="store_true", help="verify the installed dashboard artifacts")
@@ -476,7 +476,7 @@ fn main() {
                                  and p.get("pane_cwd") == str(expected)), None)
 
                 def check_picker_headings(dashboard, expected):
-                    for key, title in (("o", "새 Codex 오케스트레이터"), ("n", "새 에이전트")):
+                    for key, title in (("o", "새 오케스트레이터"), ("n", "새 에이전트")):
                         os.write(clients[0].fd, key.encode())
 
                         def heading():
@@ -565,9 +565,9 @@ fn main() {
                         wait_for("directory picker reopens", lambda: dashboard_menu(kind))
                         print(f"PASS {key} first directory is {project} (existing candidate: {present})", flush=True)
                         os.write(clients[0].fd, b"\r")
-                        if key == "n":
-                            wait_for("n opens the tool menu", lambda: dashboard_menu("Tool"))
-                            os.write(clients[0].fd, b"\r")
+                        tool_menu = "Tool" if key == "n" else "OrchestratorTool"
+                        wait_for(f"{key} opens the tool menu", lambda: dashboard_menu(tool_menu))
+                        os.write(clients[0].fd, b"\r")
                         request = wait_for(f"{key} launches {action} in {project}", lambda: next(
                             (r for r in host_call("requests") if r["state"] == "succeeded"
                              and r["request"]["action"]["kind"] == action
@@ -737,10 +737,23 @@ fn main() {
                 return plugin
 
             dashboard_pane = open_orchestration_dashboard()
-            os.write(clients[0].fd, b"o")
-            wait_for("o loads the directory catalog", lambda: any(
-                p["menu"] == "OrchestratorDirectory" and not p["menu_busy"] for p in ping(first, "dashboard")))
-            os.write(clients[0].fd, (str(project) + "\r").encode())
+
+            def choose_orchestrator_tool(directory):
+                os.write(clients[0].fd, b"o")
+                wait_for("o loads the directory catalog", lambda: any(
+                    p["menu"] == "OrchestratorDirectory" and not p["menu_busy"] for p in ping(first, "dashboard")))
+                os.write(clients[0].fd, (str(directory) + "\r").encode())
+                wait_for("directory choice opens the orchestrator tool menu", lambda: any(
+                    p["menu"] == "OrchestratorTool" and not p["menu_busy"] for p in ping(first, "dashboard")))
+
+            choose_orchestrator_tool(project)
+            requests_before = host_call("requests")
+            os.write(clients[0].fd, b"\x1b[27u")
+            wait_for("Escape cancels the orchestrator tool choice", lambda: any(
+                p["menu"] is None for p in ping(first, "dashboard")))
+            assert host_call("requests") == requests_before
+            choose_orchestrator_tool(project)
+            os.write(clients[0].fd, b"\r")
             parent = wait_for("o launches a discoverable orchestration pane", lambda: next(
                 (a for a in discovered() if a.get("orchestrator") and a["pane"]["presence"] == "present"),
                 None))
@@ -884,7 +897,7 @@ fn main() {
                 p["permissions"] for p in ping(first)))
             call(first, "action", "close-pane", "--pane-id", dashboard_pane)
             clients[0].capture = ""
-            open_orchestration_dashboard()
+            dashboard_pane = open_orchestration_dashboard()
             os.write(clients[0].fd, f"/{destination}\r".encode())
             wait_for("dashboard isolates the orchestration session", lambda: any(
                 p["query"] == destination for p in ping(first, "dashboard")))
@@ -899,7 +912,72 @@ fn main() {
             assert rejected.returncode == 1 and "pane" in rejected.stderr, rejected
             assert worker_path.is_dir()
             print("PASS stale orchestration launch rejected without deleting the worktree", flush=True)
-            (directory / "result.json").write_text(json.dumps({"passed": True, "orchestration": True}, indent=2))
+            cursor_project = directory / "cursor project"
+            subprocess.run(["git", "clone", "-q", str(project), str(cursor_project)], check=True)
+            call(destination, "action", "new-tab", "--cwd", str(cursor_project))
+            shutil.copy2(fake, directory / "agent")
+            choose_orchestrator_tool(cursor_project)
+            os.write(clients[0].fd, b"\x1b[B")
+            wait_for("Down selects Cursor", lambda: "> Cursor" in dashboard_frame(first, dashboard_pane))
+            os.write(clients[0].fd, b"\r")
+
+            def visible_cursor():
+                return [a for a in host_call("snapshot")["agents"]
+                        if a["tool"] == "cursor" and a["identity"]["session_name"] == destination
+                        and a["pane"]["presence"] == "present"]
+
+            cursor_parent = wait_for("Cursor orchestrator is discoverable", lambda: next(
+                (a for a in visible_cursor() if a["orchestrator"]), None))
+            cursor_arguments = wait_for("Cursor receives its orchestration prompt",
+                                        lambda: (cursor_project / "launch-args.log").read_text())
+            flags = "--force\n--sandbox\ndisabled\n--approve-mcps\n--trust\n--model\n"
+            assert cursor_arguments.startswith(
+                flags + "claude-opus-5-5-medium\n--\n너는 Zellij 대시보드의 Cursor 오케스트레이터다.")
+            assert "기본 모델은 sonnet5.5" in cursor_arguments
+            assert "opus5.5 모델을 고른다" in cursor_arguments
+            for instruction in ("시작 시 작업 지시가 없으면", "병합을 워커에 위임하거나",
+                                "워커를 폴링하지"):
+                assert instruction in arguments and instruction in cursor_arguments
+            assert "cursor/<슬러그>" in cursor_arguments
+            assert "codex/<슬러그>" not in cursor_arguments
+
+            def cursor_command(command):
+                return shlex.split(next(line for line in cursor_arguments.splitlines()
+                                        if line.startswith("'") and f" {command} " in line))
+
+            spawn = cursor_command("spawn-worker")
+            wrong_model = subprocess.run(
+                [*spawn, "--model", "astra", "--cwd", str(cursor_project), "--prompt", worker_prompt],
+                env=worker_environment, capture_output=True, text=True)
+            assert wrong_model.returncode == 1 and "sonnet5.5, opus5.5" in wrong_model.stderr
+            children = []
+            for alias, model in [("sonnet5.5", "claude-sonnet-5-5-medium"),
+                                 ("opus5.5", "claude-opus-5-5-medium")]:
+                worktree = directory / f"cursor-{alias}"
+                subprocess.run(["git", "-C", str(cursor_project), "worktree", "add", "-qb",
+                                f"cursor/{alias}", str(worktree), "HEAD"], check=True)
+                request = json.loads(subprocess.check_output(
+                    [*spawn, "--model", alias, "--cwd", str(worktree), "--prompt-file", str(prompt_file)],
+                    env=worker_environment, text=True))
+                assert request["state"] == "succeeded", request
+                child = wait_for(f"Cursor worker {alias} is linked to its parent", lambda: next(
+                    (a for a in visible_cursor() if a["identity"]["pane_id"] == request["pane_id"]
+                     and a["parent_id"] == cursor_parent["identity"]["agent_id"]), None))
+                received = wait_for(f"Cursor worker {alias} receives the task and exact model", lambda:
+                                    (worktree / "launch-args.log").read_text())
+                assert received.startswith(flags + model + "\n--\n너는 Zellij 대시보드 오케스트레이터가 실행한 워커")
+                assert received.endswith("\n=== TASK ===\n" + worker_prompt)
+                children.append(child["identity"]["agent_id"])
+                output = json.loads(subprocess.check_output(
+                    [*cursor_command("worker-read"), "--worker", children[-1]],
+                    env=worker_environment, text=True))
+                assert "fixture ready" in output["text"], output
+            listed = json.loads(subprocess.check_output(cursor_command("worker-list"),
+                                                        env=worker_environment, text=True))
+            assert {item["agent_id"] for item in listed} == set(children), listed
+            print(f"PASS Cursor spawn, worker-list and worker-read in {destination}", flush=True)
+            (directory / "result.json").write_text(json.dumps(
+                {"passed": True, "orchestration": True, "sessions": sessions}, indent=2))
             print(f"Artifacts: {directory}", flush=True)
             return
         if args.navigation_only:

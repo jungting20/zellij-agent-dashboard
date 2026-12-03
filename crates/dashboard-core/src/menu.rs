@@ -16,6 +16,7 @@ pub enum MenuKind {
     AliasCustom,
     Recent,
     OrchestratorDirectory,
+    OrchestratorTool,
     Tool,
     Worktree,
     WorktreeName,
@@ -262,8 +263,10 @@ impl Menu {
             MenuKind::Queue => "↑↓ 선택 · Enter 내용 · d 예약 취소 · r 중단 확인/재개 · Esc 닫기",
             MenuKind::Close => "y 종료 · ↑↓ 선택 · Enter 적용 · Esc 취소",
             MenuKind::Input => "Enter 전송/예약 · Alt+Enter 줄바꿈 · Ctrl+e 에디터 · Esc 취소",
-            MenuKind::Recent => "검색/경로 입력 · ↑↓ 선택 · Enter 다음 · Esc 취소",
-            MenuKind::OrchestratorDirectory => "검색/경로 입력 · ↑↓ 선택 · Enter 실행 · Esc 취소",
+            MenuKind::Recent | MenuKind::OrchestratorDirectory => {
+                "검색/경로 입력 · ↑↓ 선택 · Enter 다음 · Esc 취소"
+            }
+            MenuKind::OrchestratorTool => "↑↓ 선택 · Enter 실행 · Esc 취소",
             MenuKind::Result => "↑↓/PgUp/PgDn 스크롤 · Esc 닫기",
             MenuKind::Worktree => "a 추가 · s 셸 · m 병합 · t 자식 이동 · g lazygit · Esc 닫기",
             MenuKind::Merge => "a 전체 선택 · Space 선택/해제 · Enter 병합 지시 · Esc 취소",

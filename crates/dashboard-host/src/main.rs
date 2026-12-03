@@ -174,7 +174,7 @@ fn run(
             deps,
         )?),
         "help" | "--help" => {
-            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|pin-session SESSION_EPOCH true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-complete WORKER_LAUNCH_ID < SUMMARY_FILE|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
+            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|pin-session SESSION_EPOCH true/false|preview ID|spawn-worker --orchestrator ID --model MODEL --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-complete WORKER_LAUNCH_ID < SUMMARY_FILE|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
             Ok(())
         }
         "hook-config" => json(&hooks::claude_config(

@@ -1,7 +1,7 @@
 use crate::{collector, host::HostDependencies, panes, process};
 use dashboard_core::{
-    Action, ActionRequest, CodexWorkerModel, FoundProcess, Liveness, PaneOutput, Status,
-    StatusSource,
+    Action, ActionRequest, FoundProcess, Liveness, OrchestratorTool, PaneOutput, Status,
+    StatusSource, WorkerModel,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -25,11 +25,43 @@ pub struct WorkerSummary {
     pub summary: String,
 }
 
-pub fn codex_model(model: CodexWorkerModel) -> &'static str {
+pub fn model_id(model: WorkerModel) -> &'static str {
     match model {
-        CodexWorkerModel::Sol => "gpt-6.2-sol",
-        CodexWorkerModel::Astra => "gpt-6.2-astra",
+        WorkerModel::Sol => "gpt-6.2-sol",
+        WorkerModel::Astra => "gpt-6.2-astra",
+        WorkerModel::Sonnet55 => "claude-sonnet-5-5-medium",
+        WorkerModel::Opus55 => "claude-opus-5-5-medium",
     }
+}
+
+fn worker_models(tool: OrchestratorTool) -> [(&'static str, WorkerModel); 2] {
+    match tool {
+        OrchestratorTool::Codex => [("sol", WorkerModel::Sol), ("astra", WorkerModel::Astra)],
+        OrchestratorTool::Cursor => [
+            ("sonnet5.5", WorkerModel::Sonnet55),
+            ("opus5.5", WorkerModel::Opus55),
+        ],
+    }
+}
+
+pub fn judgment_model(tool: OrchestratorTool) -> WorkerModel {
+    worker_models(tool)[1].1
+}
+
+fn model_error(tool: OrchestratorTool) -> String {
+    let [(default, _), (judgment, _)] = worker_models(tool);
+    format!(
+        "{} 오케스트레이터의 지원 모델: {default}, {judgment}",
+        tool.label()
+    )
+}
+
+pub fn validate_worker_model(tool: OrchestratorTool, model: WorkerModel) -> Result<(), String> {
+    worker_models(tool)
+        .iter()
+        .any(|(_, supported)| *supported == model)
+        .then_some(())
+        .ok_or_else(|| model_error(tool))
 }
 
 fn quote_shell(value: &str) -> String {
@@ -102,22 +134,20 @@ pub fn complete(
         .map_err(|e| e.to_string())
 }
 
-pub fn prompt(state: &Path, launch_id: &str) -> Result<String, String> {
+pub fn prompt(tool: OrchestratorTool, state: &Path, launch_id: &str) -> Result<String, String> {
     let executable = env::current_exe().map_err(|e| e.to_string())?;
     let executable = executable.to_str().ok_or("host path is not UTF-8")?;
     let state = state.to_str().ok_or("state path is not UTF-8")?;
-    let host = quote_shell(executable);
-    let state = quote_shell(state);
-    let issuer = quote_shell(launch_id);
+    let [(default, _), (judgment, _)] = worker_models(tool);
     Ok(format!(
-        "{}\n실행할 때는 명령 이름 대신 아래 명령 접두사를 그대로 사용한다.\n\
-         - 워커 생성: 뒤에 --model, --cwd, 그리고 --prompt 또는 --prompt-file을 붙인다. 경로와 프롬프트는 각각 하나의 셸 인자로 전달한다.\n\
-         - 워커 목록 조회: 아래 worker-list 명령을 그대로 실행한다.\n\
-         - 워커 화면 읽기: 아래 worker-read 명령 뒤에 --worker <에이전트ID>를 붙인다.\n\n\
-         {host} --state-dir {state} spawn-worker --orchestrator {issuer}\n\
-         {host} --state-dir {state} worker-list --orchestrator {issuer}\n\
-         {host} --state-dir {state} worker-read --orchestrator {issuer}\n",
         include_str!("orchestrator-prompt.md"),
+        tool = tool.label(),
+        branch_prefix = tool.id(),
+        default = default,
+        judgment = judgment,
+        host = quote_shell(executable),
+        state = quote_shell(state),
+        issuer = quote_shell(launch_id),
     ))
 }
 
@@ -152,7 +182,7 @@ fn resolve_orchestrator(issuer: &str, deps: &HostDependencies) -> Result<FoundPr
         .ok_or_else(|| "오케스트레이터 pane이 종료되었거나 실행 세대가 바뀌었습니다".into())
 }
 
-fn parse_worker_args(args: &[String]) -> Result<(&str, CodexWorkerModel, &str, String), String> {
+fn parse_worker_args(args: &[String]) -> Result<(&str, &str, &str, String), String> {
     let argv: Vec<_> = args.iter().map(String::as_str).collect();
     let (issuer, model, cwd, prompt) = match argv.as_slice() {
         ["--orchestrator", issuer, "--model", model, "--cwd", cwd, "--prompt", prompt] => {
@@ -165,22 +195,23 @@ fn parse_worker_args(args: &[String]) -> Result<(&str, CodexWorkerModel, &str, S
         }
         _ => {
             return Err(
-                "usage: spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT | --prompt-file PATH)"
+                "usage: spawn-worker --orchestrator ID --model MODEL --cwd PATH (--prompt TEXT | --prompt-file PATH)"
                     .into(),
             );
         }
-    };
-    let model = match model {
-        "sol" => CodexWorkerModel::Sol,
-        "astra" => CodexWorkerModel::Astra,
-        _ => return Err("지원 모델: sol, astra".into()),
     };
     Ok((issuer, model, cwd, prompt))
 }
 
 pub fn worker_request(args: &[String], deps: &HostDependencies) -> Result<ActionRequest, String> {
-    let (issuer, model, cwd, prompt) = parse_worker_args(args)?;
+    let (issuer, alias, cwd, prompt) = parse_worker_args(args)?;
     let parent = resolve_orchestrator(issuer, deps)?;
+    let tool =
+        OrchestratorTool::from_id(&parent.tool).ok_or("지원하지 않는 오케스트레이터 도구")?;
+    let model = worker_models(tool)
+        .into_iter()
+        .find_map(|(name, model)| (name == alias).then_some(model))
+        .ok_or_else(|| model_error(tool))?;
     Ok(ActionRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         action: Action::SpawnWorker {
@@ -266,7 +297,7 @@ mod tests {
         ];
         let (issuer, model, cwd, prompt) = parse_worker_args(&args).unwrap();
         assert_eq!(issuer, "launch-1");
-        assert_eq!(model, CodexWorkerModel::Sol);
+        assert_eq!(model, "sol");
         assert_eq!(cwd, "/tmp/wt");
         assert_eq!(prompt, "첫 줄\n둘째 줄 '따옴표'");
     }

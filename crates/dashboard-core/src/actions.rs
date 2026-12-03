@@ -36,10 +36,12 @@ pub enum Action {
         session: String,
         epoch: String,
         cwd: String,
+        #[serde(default)]
+        tool: OrchestratorTool,
     },
     SpawnWorker {
         parent: Identity,
-        model: CodexWorkerModel,
+        model: WorkerModel,
         cwd: String,
         prompt: String,
     },
@@ -106,11 +108,43 @@ impl Action {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorTool {
+    #[default]
+    Codex,
+    Cursor,
+}
+
+impl OrchestratorTool {
+    pub const ALL: [Self; 2] = [Self::Codex, Self::Cursor];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Cursor => "Cursor",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.id() == id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CodexWorkerModel {
+pub enum WorkerModel {
     Sol,
     Astra,
+    Sonnet55,
+    Opus55,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,8 +278,10 @@ mod tests {
             })
         );
         for (model, value) in [
-            (CodexWorkerModel::Sol, "sol"),
-            (CodexWorkerModel::Astra, "astra"),
+            (WorkerModel::Sol, "sol"),
+            (WorkerModel::Astra, "astra"),
+            (WorkerModel::Sonnet55, "sonnet55"),
+            (WorkerModel::Opus55, "opus55"),
         ] {
             assert_eq!(serde_json::to_value(model).unwrap(), value);
             let action: Action = serde_json::from_value(serde_json::json!({
@@ -262,6 +298,21 @@ mod tests {
         }))
         .unwrap();
         assert!(!launch.orchestrator);
+    }
+
+    #[test]
+    fn legacy_launch_orchestrator_defaults_to_codex() {
+        let action: Action = serde_json::from_value(serde_json::json!({
+            "kind": "launch_orchestrator", "session": "dev", "epoch": "e", "cwd": "/tmp"
+        }))
+        .unwrap();
+        assert!(matches!(
+            action,
+            Action::LaunchOrchestrator {
+                tool: OrchestratorTool::Codex,
+                ..
+            }
+        ));
     }
 
     #[test]
