@@ -429,7 +429,8 @@ fn launch(
                     close_on_exit: true,
                     program: nvim.into_os_string(),
                     args: vec![
-                        "--clean".into(),
+                        "-i".into(),
+                        "NONE".into(),
                         "-n".into(),
                         "-M".into(),
                         "--cmd".into(),
