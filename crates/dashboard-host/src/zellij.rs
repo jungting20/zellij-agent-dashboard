@@ -841,6 +841,44 @@ mod tests {
     }
 
     #[test]
+    fn replacement_without_stdout_waits_for_the_slot_to_be_replaced() {
+        let runner = RecordingRunner::new(
+            r#"[{"id":42,"is_plugin":false,"tab_id":9,"title":"워커 완료 기록"}]"#.as_bytes(),
+        );
+        runner.responses.borrow_mut().extend([
+            vec![],
+            r#"[{"id":7,"is_plugin":false,"tab_id":9,"title":"record-slot"},
+                 {"id":15,"is_plugin":false,"tab_id":9,"title":"워커 완료 기록"}]"#
+                .as_bytes()
+                .to_vec(),
+        ]);
+        let host = ZellijCli::new("zellij", &runner);
+        let options = NewPane {
+            replace: Some(7),
+            tab_id: Some(9),
+            cwd: "/project".into(),
+            title: "워커 완료 기록".into(),
+            floating: false,
+            no_focus: true,
+            close_on_exit: true,
+            program: "nvim".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            host.new_pane(&SessionId("dev".into()), &options).unwrap(),
+            pane_id(42)
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|spec| spec.args[3] == "new-pane")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn creation_preserves_argv_and_validates_terminal_id() {
         let runner = RecordingRunner::new(b"terminal_42\n");
         let host = ZellijCli::new("zellij", &runner);
