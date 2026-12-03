@@ -3,4 +3,7 @@ layout {
         pane name="orchestrator-slot" command="/bin/cat"
         pane name="record-slot" command="/bin/cat"
     }
+    pane size=1 borderless=true {
+        plugin location="zellij:compact-bar"
+    }
 }

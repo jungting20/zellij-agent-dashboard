@@ -280,6 +280,7 @@ sleep .2
         )?;
         let mut panes = parse_panes(session, &bytes)?;
         panes.retain(|p| p.tab_id == Some(tab) && !p.is_suppressed && !p.is_floating);
+        panes.retain(|p| !(p.is_plugin && p.plugin_url.as_deref() == Some("zellij:compact-bar")));
         if panes.iter().any(|p| p.is_plugin) {
             return Err("전용 탭에 다른 tiled 플러그인이 있습니다".into());
         }
