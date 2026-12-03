@@ -64,10 +64,11 @@ fn executable(name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{name} 실행 파일을 찾을 수 없습니다"))
 }
 
-pub fn catalog(deps: &HostDependencies) -> Result<Catalog, String> {
+pub fn catalog(deps: &HostDependencies, initial_cwd: Option<&str>) -> Result<Catalog, String> {
     let store = deps.repository.catalog()?;
     let inventory = process::inventory(deps.runner)?;
-    let mut directories = store.directories;
+    let mut directories: Vec<_> = initial_cwd.into_iter().map(String::from).collect();
+    directories.extend(store.directories);
     directories.extend(store.agents.iter().map(|a| a.cwd.clone()));
     if let Ok(bytes) = command::output(
         deps.runner,

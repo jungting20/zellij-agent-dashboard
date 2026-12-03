@@ -145,9 +145,11 @@ impl Dashboard {
                 ("g: lazygit".into(), "lazygit".into()),
             ];
         }
-        if kind.is_directory_picker() || kind == MenuKind::Worktree {
+        if kind.is_directory_picker() {
+            self.host("catalog", self.initial_cwd.as_deref(), "catalog");
+            menu.busy = true;
+        } else if kind == MenuKind::Worktree {
             self.host("catalog", None, "catalog");
-            menu.busy = kind.is_directory_picker();
         }
         if kind == MenuKind::Requests {
             menu.busy = true;

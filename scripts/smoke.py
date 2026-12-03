@@ -14,6 +14,7 @@ import signal
 import sqlite3
 import subprocess
 import struct
+import tempfile
 import termios
 import time
 import uuid
@@ -98,10 +99,12 @@ def main():
                         const=Path.home() / ".config/zellij/plugins",
                         help="check session pins with the host and WASM installed in PLUGIN_DIR")
     parser.add_argument("--orchestration-only", action="store_true", help="check Codex orchestration with a fixture")
+    parser.add_argument("--directory-first-only", type=Path, metavar="PLUGIN_DIR",
+                        help="check n/o directory selection using the artifacts in PLUGIN_DIR")
     args = parser.parse_args()
     zellij = shutil.which("zellij")
     assert zellij, "zellij is required"
-    artifacts = args.session_pins_only.resolve() if args.session_pins_only else ROOT / "dist"
+    artifacts = (args.directory_first_only or args.session_pins_only or ROOT / "dist").resolve()
     host = artifacts / "dashboard-host"
     assert host.exists(), "run scripts/build.sh and install.sh for installed verification"
     run_id = uuid.uuid4().hex[:10]
@@ -115,7 +118,7 @@ def main():
                                "last_scan_ms": 0, "agents": {}, "activities": []}).encode()
     (state / "store.json").write_bytes(legacy_bytes)
     wasm = artifacts / "agent-dashboard.wasm"
-    if not args.session_pins_only:
+    if not (args.session_pins_only or args.directory_first_only):
         wasm = Path(shutil.copy2(wasm, directory / "dashboard.wasm"))
     host_path = str(host)
     state_path = str(state)
@@ -186,14 +189,14 @@ load_plugins {{
     background_fixtures = []
     base_config = f"host_path={host_path},state_dir={state_path}"
 
-    def call(session, *command, timeout=8):
+    def call(session, *command, timeout=8, cwd=None):
         for client in clients:
             client.pump()
         environment = os.environ.copy()
         for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
             environment.pop(key, None)
         result = subprocess.run([zellij, "--session", session, *command], env=environment, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True, timeout=timeout, cwd=cwd)
         if result.returncode and "already focused" not in result.stderr:
             raise RuntimeError(f"Zellij {command[0]} failed: {result.stderr.strip()}")
         return result.stdout
@@ -201,6 +204,22 @@ load_plugins {{
     def host_call(*command, input=None):
         return json.loads(subprocess.check_output([str(host), "--state-dir", str(state), *command],
                                                  input=input, text=True))
+
+    def dashboard_frame(session, pane):
+        subscription = subprocess.Popen(
+            [zellij, "--session", session, "subscribe", "--pane-id", pane, "--format", "json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        try:
+            if not select.select([subscription.stdout], [], [], 2)[0]:
+                return ""
+            line = subscription.stdout.readline()
+            if not line.startswith("{"):
+                return ""
+            return "\n".join(json.loads(line).get("viewport", []))
+        finally:
+            subscription.kill()
+            subscription.wait(timeout=3)
+            subscription.stdout.close()
 
     def ping(session, mode="collector", plugin=wasm):
         # The CLI launcher resolves paths before configuring its dashboard.
@@ -362,7 +381,8 @@ load_plugins {{
         call(first, "action", "close-pane", "--pane-id", pane)
         before = max(p["polls"] for p in ping(first))
         wait_for("collector survives dashboard pane close", lambda: max(p["polls"] for p in ping(first)) > before)
-        if not (args.navigation_only or args.orchestration_only or args.session_pins_only):
+        if not (args.navigation_only or args.orchestration_only or args.session_pins_only
+                or args.directory_first_only):
             clients.append(Client([zellij, "attach", first], directory))
             wait_for("collector with two attached clients", lambda: any(p["permissions"] for p in ping(first)))
 
@@ -397,6 +417,73 @@ fn main() {
 ''')
         rustup = os.environ.get("ZAD_RUSTUP", str(Path.home() / ".cargo/bin/rustup"))
         subprocess.run([rustup, "run", "1.88.0", "rustc", str(source), "-o", str(fake)], check=True)
+        if args.directory_first_only:
+            zoxide = directory / "zoxide"
+            zoxide.write_text('#!/bin/sh\ncat "${0%/*}/zoxide-list"\n')
+            zoxide.chmod(0o755)
+            call(first, "action", "start-or-reload-plugin", f"file:{wasm}",
+                 "--configuration", f"mode=collector,{base_config}")
+            wait_for("collector ready after reload", lambda: any(
+                p["revision"] is not None for p in ping(first)))
+            # Keep paths short enough for the popup to display them in full.
+            with tempfile.TemporaryDirectory(prefix="zad-dir-", dir="/tmp") as projects:
+                projects = Path(projects).resolve()
+                for key, kind, action in (("n", "Recent", "launch"),
+                                          ("o", "OrchestratorDirectory", "launch_orchestrator")):
+                    for present in (False, True):
+                        case = projects / f"{key}-{'present' if present else 'absent'}"
+                        case.mkdir()
+                        project, before, after = (case / name for name in ("project", "before", "after"))
+                        before.mkdir()
+                        after.mkdir()
+                        subprocess.run(["git", "init", "-q", str(project)], check=True)
+                        candidates = [before, project, after, project] if present else [before, after]
+                        (directory / "zoxide-list").write_text("\n".join(map(str, candidates)) + "\n")
+                        # Give the launch adapters a destination in an owned session.
+                        call(first, "action", "new-tab", "--cwd", str(project))
+                        call(first, "action", "go-to-tab", "1")
+                        dashboard = call(first, "plugin", "--configuration", f"mode=dashboard,{base_config}",
+                                         "--skip-plugin-cache", "--", f"file:{wasm}", cwd=project).strip()
+
+                        def dashboard_menu(menu):
+                            return any(f'plugin_{p["plugin_id"]}' == dashboard and p["revision"] is not None
+                                       and p["menu"] == menu and not p["menu_busy"]
+                                       for p in ping(first, "dashboard"))
+
+                        wait_for("reopened dashboard loaded", lambda: dashboard_menu(None))
+                        os.write(clients[0].fd, key.encode())
+                        wait_for(f"{key} loads directory picker", lambda: dashboard_menu(kind))
+                        frame = dashboard_frame(first, dashboard)
+                        assert f"│ > {project} " in frame, frame
+                        query = f"{projects.name}/{case.name}"
+                        os.write(clients[0].fd, query.encode())
+
+                        def fixture_rows():
+                            frame = dashboard_frame(first, dashboard)
+                            return frame if f"> {query}▏" in frame else None
+
+                        frame = wait_for("filter isolates the fixture directories", fixture_rows)
+                        rows = [Path(m.group(1)) for m in re.finditer(
+                            rf"│ [ >] ({re.escape(str(case))}/\S+) +│", frame)]
+                        assert rows == [project, before, after], frame
+                        os.write(clients[0].fd, b"\x1b[27u")
+                        wait_for("Escape closes the filtered picker", lambda: dashboard_menu(None))
+                        os.write(clients[0].fd, key.encode())
+                        wait_for("directory picker reopens", lambda: dashboard_menu(kind))
+                        print(f"PASS {key} first directory is {project} (existing candidate: {present})", flush=True)
+                        os.write(clients[0].fd, b"\r")
+                        if key == "n":
+                            wait_for("n opens the tool menu", lambda: dashboard_menu("Tool"))
+                            os.write(clients[0].fd, b"\r")
+                        request = wait_for(f"{key} launches {action} in {project}", lambda: next(
+                            (r for r in host_call("requests") if r["state"] == "succeeded"
+                             and r["request"]["action"]["kind"] == action
+                             and r["request"]["action"]["cwd"] == str(project)), None))
+                        wait_for("fixture starts in selected directory", lambda: (project / "launch-args.log").exists())
+                        call(first, "action", "close-pane", "--pane-id", f'terminal_{request["pane_id"]}')
+                        call(first, "action", "close-pane", "--pane-id", dashboard)
+            print(f"PASS directory selection with {wasm} in {first}", flush=True)
+            return
         for session in sessions:
             call(session, "action", "new-pane", "--name", "discovery-test", "--cwd", str(directory), "--", str(fake), "300")
         def discovered():
@@ -427,28 +514,11 @@ fn main() {
                 wait_for("dashboard search shows both owned sessions", lambda: dashboard_ready(local["agent_id"]))
                 return pane
 
-            def dashboard_frame():
-                subscription = subprocess.Popen(
-                    [zellij, "--session", first, "subscribe", "--pane-id", dashboard, "--format", "json"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
-                try:
-                    if not select.select([subscription.stdout], [], [], 2)[0]:
-                        return ""
-                    line = subscription.stdout.readline()
-                    if not line.startswith("{"):
-                        return ""
-                    event = json.loads(line)
-                    return "\n".join(event.get("viewport", []))
-                finally:
-                    subscription.kill()
-                    subscription.wait(timeout=3)
-                    subscription.stdout.close()
-
             def session_group(name, count, pinned=False):
                 return f'{"* " if pinned else ""}{name} ({count})'
 
             def screen_has_groups(first_group, second_group):
-                frame = dashboard_frame()
+                frame = dashboard_frame(first, dashboard)
                 if (frame.count(first_group) == 1 and frame.count(second_group) == 1
                         and frame.index(first_group) < frame.index(second_group)
                         and "PINNED (" not in frame and " │ " not in frame):
