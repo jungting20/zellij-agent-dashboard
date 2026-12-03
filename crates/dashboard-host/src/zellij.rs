@@ -1,7 +1,7 @@
 use crate::{
     command::{self, CommandRunner, CommandSpec},
     host::{pane_id, pane_number},
-    terminal::{NewPane, PaneId, SessionId, TerminalHost, TerminalPane},
+    terminal::{NewPane, OrchestrationSlots, PaneId, SessionId, TerminalHost, TerminalPane},
 };
 use serde::Deserialize;
 use std::{ffi::OsString, path::Path, time::Duration};
@@ -136,11 +136,100 @@ impl<'a> ZellijCli<'a> {
         )
     }
 
+    fn create_tab(
+        &self,
+        session: &SessionId,
+        cwd: &Path,
+        name: &str,
+        layout: Option<&Path>,
+    ) -> Result<u32, String> {
+        let layout_args: Vec<OsString> = layout
+            .into_iter()
+            .flat_map(|path| ["--layout".into(), path.as_os_str().to_owned()])
+            .collect();
+        let clients = self.action(
+            session,
+            vec!["list-clients".into()],
+            Duration::from_secs(2),
+            128 * 1024,
+        )?;
+        if String::from_utf8_lossy(&clients).lines().count() <= 1 {
+            // Zellij 0.45 drops new-tab requests without an attached client.
+            // Attach a finite, owned PTY client only for tab creation.
+            let script = r#"stty rows 32 cols 120
+"$1" attach "$2" < /dev/tty & client=$!
+trap 'kill -TERM "$client" 2>/dev/null; wait "$client" 2>/dev/null' EXIT
+attempt=0
+while ! "$1" --session "$2" action list-clients | awk 'NR>1 { found=1 } END { exit !found }'; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 40 ] || exit 1
+    sleep .05
+done
+"$1" --session "$2" action new-tab --name "$4" --cwd "$3" --no-focus "${@:5}"
+sleep .2
+"#;
+            let mut spec = CommandSpec::new("/usr/bin/script", Some(Duration::from_secs(8)), 0)
+                .args([
+                    OsString::from("-q"),
+                    "/dev/null".into(),
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    script.into(),
+                    "zad-project-tab".into(),
+                    self.executable.clone(),
+                    session.0.clone().into(),
+                    cwd.as_os_str().to_owned(),
+                    name.into(),
+                ])
+                .args(layout_args);
+            spec.capture = false;
+            spec.hold_stdin = true;
+            spec.env = ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"]
+                .into_iter()
+                .map(|key| (key.into(), None))
+                .collect();
+            spec.env
+                .push(("TERM".into(), Some("xterm-256color".into())));
+            command::output(self.runner, spec)?;
+            return self.wait_named_tab(session, cwd, None, layout.map(|_| name));
+        }
+        let bytes = self.action(
+            session,
+            vec![
+                "new-tab".into(),
+                "--name".into(),
+                name.into(),
+                "--cwd".into(),
+                cwd.as_os_str().to_owned(),
+                "--no-focus".into(),
+            ]
+            .into_iter()
+            .chain(layout_args)
+            .collect(),
+            Duration::from_secs(5),
+            128 * 1024,
+        )?;
+        let tab = String::from_utf8_lossy(&bytes)
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Zellij did not return a tab ID".to_owned())?;
+        self.wait_project_tab(session, cwd, Some(tab))
+    }
     fn wait_project_tab(
         &self,
         session: &SessionId,
         cwd: &std::path::Path,
         expected_tab: Option<u32>,
+    ) -> Result<u32, String> {
+        self.wait_named_tab(session, cwd, expected_tab, None)
+    }
+
+    fn wait_named_tab(
+        &self,
+        session: &SessionId,
+        cwd: &Path,
+        expected_tab: Option<u32>,
+        name: Option<&str>,
     ) -> Result<u32, String> {
         // Creation returns before pane cwd metadata is always available.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -161,6 +250,7 @@ impl<'a> ZellijCli<'a> {
                 .iter()
                 .filter(|pane| {
                     !pane.is_plugin
+                        && name.is_none_or(|n| pane.tab_name == n)
                         && expected_tab.is_none_or(|tab| pane.tab_id == Some(tab))
                         && pane
                             .pane_cwd
@@ -179,6 +269,65 @@ impl<'a> ZellijCli<'a> {
                 _ => return Err("생성한 프로젝트 탭을 확인할 수 없습니다".into()),
             }
         }
+    }
+
+    fn tiled_panes(&self, session: &SessionId, tab: u32) -> Result<Vec<CliPane>, String> {
+        let bytes = self.action(
+            session,
+            vec!["list-panes".into(), "--all".into(), "--json".into()],
+            Duration::from_secs(2),
+            1024 * 1024,
+        )?;
+        let mut panes = parse_panes(session, &bytes)?;
+        panes.retain(|p| p.tab_id == Some(tab) && !p.is_suppressed && !p.is_floating);
+        if panes.iter().any(|p| p.is_plugin) {
+            return Err("전용 탭에 다른 tiled 플러그인이 있습니다".into());
+        }
+        panes.sort_by_key(|p| (p.pane_y, p.pane_x));
+        Ok(panes)
+    }
+
+    fn arrange_workers(&self, session: &SessionId, tab: u32, order: &[u32]) -> Result<(), String> {
+        self.action(
+            session,
+            vec![
+                "apply-tiled-swap-layout".into(),
+                "--tab-id".into(),
+                tab.to_string().into(),
+                "dashboard-workers".into(),
+            ],
+            Duration::from_secs(5),
+            128 * 1024,
+        )?;
+        // Zellij assigns existing panes breadth-first. Rotate each terminal back
+        // to its row-major slot without replacing the running process.
+        let panes = self.tiled_panes(session, tab)?;
+        let mut actual: Vec<_> = panes.iter().map(|p| p.id).collect();
+        if actual.len() != order.len() {
+            return Err("배치 중 pane 수가 변경되었습니다".into());
+        }
+        for (slot, id) in order.iter().enumerate() {
+            let index = actual[slot..]
+                .iter()
+                .position(|other| other == id)
+                .ok_or("배치 중 pane이 변경되었습니다")?
+                + slot;
+            for _ in slot..index {
+                self.pane_action(session, &pane_id(*id), "move-pane-backwards", vec![])?;
+            }
+            actual[slot..=index].rotate_right(1);
+        }
+        let placed = self.tiled_panes(session, tab)?;
+        let mut rows = placed.chunk_by(|a, b| a.pane_y == b.pane_y);
+        if !placed.iter().map(|p| p.id).eq(order.iter().copied())
+            || rows.next().map(|r| r.len()) != Some(2)
+            || !rows
+                .map(|r| r.len())
+                .eq(order[2..].chunks(4).map(|r| r.len()))
+        {
+            return Err("요청한 행과 열을 확인할 수 없습니다. 탭의 화면 크기를 확인하세요".into());
+        }
+        Ok(())
     }
 
     fn pane_action(
@@ -202,6 +351,10 @@ impl<'a> ZellijCli<'a> {
 #[derive(Deserialize)]
 struct CliPane {
     id: u32,
+    #[serde(default)]
+    pane_x: usize,
+    #[serde(default)]
+    pane_y: usize,
     is_plugin: bool,
     #[serde(default)]
     is_floating: bool,
@@ -335,11 +488,12 @@ impl TerminalHost for ZellijCli<'_> {
     }
     fn new_pane(&self, session: &SessionId, options: &NewPane) -> Result<PaneId, String> {
         let mut args = vec!["new-pane".into()];
-        if options.right_of.is_some() {
+        if let Some(slot) = options.replace {
             args.extend([
-                "--direction".into(),
-                "right".into(),
-                "--near-current-pane".into(),
+                "--in-place".into(),
+                "--close-replaced-pane".into(),
+                "--pane-id".into(),
+                format!("terminal_{slot}").into(),
             ]);
         } else if let Some(tab) = options.tab_id {
             args.extend(["--tab-id".into(), tab.to_string().into()]);
@@ -362,50 +516,79 @@ impl TerminalHost for ZellijCli<'_> {
             options.program.clone(),
         ]);
         args.extend(options.args.clone());
-        let mut spec = CommandSpec::new(
-            self.executable.clone(),
-            Some(Duration::from_millis(1200)),
-            128 * 1024,
-        )
-        .args(["--session", &session.0, "action"])
-        .args(args);
-        let bytes = if let Some(anchor) = options.right_of {
-            spec.env
-                .push(("ZELLIJ_PANE_ID".into(), Some(anchor.to_string().into())));
-
-            match command::output(self.runner, spec.clone()) {
-                Err(error)
-                    if error.contains("Cannot split a pane while floating panes are visible") =>
-                {
-                    // Zellij rejects directional splits behind a floating dashboard.
-                    // Restore its visibility even if the second split fails.
-                    let tab = options.tab_id.ok_or(error)?.to_string();
-                    let visibility = |action: &str| {
-                        self.action(
-                            session,
-                            vec![action.into(), "--tab-id".into(), tab.clone().into()],
-                            Duration::from_secs(2),
-                            128 * 1024,
-                        )
-                    };
-                    visibility("hide-floating-panes")?;
-                    let split = command::output(self.runner, spec);
-                    visibility("show-floating-panes")?;
-                    split?
-                }
-                result => result?,
-            }
-        } else {
-            command::output(self.runner, spec)?
-        };
+        let bytes = self.action(session, args, Duration::from_secs(5), 128 * 1024)?;
         let value = String::from_utf8_lossy(&bytes);
+        if let (true, Some(tab), Some(slot)) =
+            (value.trim().is_empty(), options.tab_id, options.replace)
+        {
+            // The CLI can return before the replacement appears in list-panes.
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                let panes = self.tiled_panes(session, tab)?;
+                if !panes.iter().any(|pane| pane.id == slot) {
+                    let mut matching = panes.iter().filter(|pane| pane.title == options.title);
+                    if let (Some(pane), None) = (matching.next(), matching.next()) {
+                        return Ok(pane_id(pane.id));
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         let id = value
             .trim()
             .strip_prefix("terminal_")
-            .ok_or("Zellij did not return a terminal pane ID")?;
+            .ok_or_else(|| format!("Zellij did not return a terminal pane ID: {value:?}"))?;
         let number = id.parse::<u32>().map_err(|_| "invalid created pane ID")?;
         Ok(pane_id(number))
     }
+    fn orchestration_slots(
+        &self,
+        session: &SessionId,
+        cwd: &Path,
+        name: &str,
+    ) -> Result<OrchestrationSlots, String> {
+        let layout = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is missing")?)
+            .join(".config/zellij/layouts/agent-dashboard-orchestration.kdl");
+        let tab = self.create_tab(session, cwd, name, Some(&layout))?;
+        let panes = self.tiled_panes(session, tab)?;
+        match panes.as_slice() {
+            [parent, editor]
+                if parent.title == "orchestrator-slot" && editor.title == "record-slot" =>
+            {
+                Ok(OrchestrationSlots {
+                    tab,
+                    parent: parent.id,
+                    record: editor.id,
+                })
+            }
+            _ => Err(format!(
+                "오케스트레이션 탭 {tab}의 시작 pane을 확인할 수 없습니다"
+            )),
+        }
+    }
+
+    fn new_worker(
+        &self,
+        session: &SessionId,
+        options: &NewPane,
+        parent: u32,
+    ) -> Result<PaneId, String> {
+        let tab = options.tab_id.ok_or("missing orchestration tab")?;
+        let before = self.tiled_panes(session, tab)?;
+        if !before.iter().any(|p| p.id == parent) {
+            return Err("부모 pane의 탭이 변경되었습니다".into());
+        }
+        let mut order: Vec<_> = before.iter().map(|p| p.id).collect();
+        let worker = self.new_pane(session, options)?;
+        order.push(pane_number(&worker)?);
+        self.arrange_workers(session, tab, &order)
+            .map_err(|e| format!("워커 pane {} 실행 후 배치 실패: {e}", worker.0))?;
+        Ok(worker)
+    }
+
     fn create_project_tab(
         &self,
         session: &SessionId,
@@ -413,68 +596,7 @@ impl TerminalHost for ZellijCli<'_> {
         new_session: bool,
     ) -> Result<u32, String> {
         if !new_session {
-            let clients = self.action(
-                session,
-                vec!["list-clients".into()],
-                Duration::from_secs(2),
-                128 * 1024,
-            )?;
-            if String::from_utf8_lossy(&clients).lines().count() <= 1 {
-                // Zellij 0.45 drops new-tab requests without an attached client.
-                // Attach a finite, owned PTY client only for tab creation.
-                let script = r#"stty rows 32 cols 120
-"$1" attach "$2" < /dev/tty & client=$!
-trap 'kill -TERM "$client" 2>/dev/null; wait "$client" 2>/dev/null' EXIT
-attempt=0
-while ! "$1" --session "$2" action list-clients | awk 'NR>1 { found=1 } END { exit !found }'; do
-    attempt=$((attempt + 1))
-    [ "$attempt" -lt 40 ] || exit 1
-    sleep .05
-done
-"$1" --session "$2" action new-tab --name "$2" --cwd "$3" --no-focus
-sleep .2
-"#;
-                let mut spec = CommandSpec::new("/usr/bin/script", Some(Duration::from_secs(8)), 0)
-                    .args([
-                        OsString::from("-q"),
-                        "/dev/null".into(),
-                        "/bin/sh".into(),
-                        "-c".into(),
-                        script.into(),
-                        "zad-project-tab".into(),
-                        self.executable.clone(),
-                        session.0.clone().into(),
-                        cwd.as_os_str().to_owned(),
-                    ]);
-                spec.capture = false;
-                spec.hold_stdin = true;
-                spec.env = ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"]
-                    .into_iter()
-                    .map(|key| (key.into(), None))
-                    .collect();
-                spec.env
-                    .push(("TERM".into(), Some("xterm-256color".into())));
-                command::output(self.runner, spec)?;
-                return self.wait_project_tab(session, cwd, None);
-            }
-            let bytes = self.action(
-                session,
-                vec![
-                    "new-tab".into(),
-                    "--name".into(),
-                    session.0.clone().into(),
-                    "--cwd".into(),
-                    cwd.as_os_str().to_owned(),
-                    "--no-focus".into(),
-                ],
-                Duration::from_secs(5),
-                128 * 1024,
-            )?;
-            let tab = String::from_utf8_lossy(&bytes)
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| "Zellij did not return a tab ID".to_owned())?;
-            return self.wait_project_tab(session, cwd, Some(tab));
+            return self.create_tab(session, cwd, &session.0, None);
         }
         // Let Zellij resolve the user's configured default layout and swap layout.
         let mut spec = CommandSpec::new(
@@ -725,11 +847,49 @@ mod tests {
     }
 
     #[test]
+    fn replacement_without_stdout_waits_for_the_slot_to_be_replaced() {
+        let runner = RecordingRunner::new(
+            r#"[{"id":42,"is_plugin":false,"tab_id":9,"title":"워커 완료 기록"}]"#.as_bytes(),
+        );
+        runner.responses.borrow_mut().extend([
+            vec![],
+            r#"[{"id":7,"is_plugin":false,"tab_id":9,"title":"record-slot"},
+                 {"id":15,"is_plugin":false,"tab_id":9,"title":"워커 완료 기록"}]"#
+                .as_bytes()
+                .to_vec(),
+        ]);
+        let host = ZellijCli::new("zellij", &runner);
+        let options = NewPane {
+            replace: Some(7),
+            tab_id: Some(9),
+            cwd: "/project".into(),
+            title: "워커 완료 기록".into(),
+            floating: false,
+            no_focus: true,
+            close_on_exit: true,
+            program: "nvim".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            host.new_pane(&SessionId("dev".into()), &options).unwrap(),
+            pane_id(42)
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|spec| spec.args[3] == "new-pane")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn creation_preserves_argv_and_validates_terminal_id() {
         let runner = RecordingRunner::new(b"terminal_42\n");
         let host = ZellijCli::new("zellij", &runner);
         let options = NewPane {
-            right_of: None,
+            replace: None,
             tab_id: Some(9),
             cwd: "/한글 경로".into(),
             title: "작업 창".into(),

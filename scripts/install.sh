@@ -8,7 +8,13 @@ for dashboard_artifact in agent-dashboard.wasm dashboard-host; do
         exit 1
     fi
 done
-mkdir -p "$dashboard_plugins"
+dashboard_layouts="$HOME/.config/zellij/layouts"
+mkdir -p "$dashboard_plugins" "$dashboard_layouts"
+layout=agent-dashboard-orchestration
+install -m 644 "$dashboard_root/layouts/$layout.kdl" "$dashboard_layouts/.$layout.new"
+awk -f "$dashboard_root/scripts/orchestration-swap.awk" > "$dashboard_layouts/.$layout.swap.new"
+mv -f "$dashboard_layouts/.$layout.swap.new" "$dashboard_layouts/$layout.swap.kdl"
+mv -f "$dashboard_layouts/.$layout.new" "$dashboard_layouts/$layout.kdl"
 for dashboard_artifact in agent-dashboard.wasm dashboard-host; do
     install -m 755 "$dashboard_root/dist/$dashboard_artifact" "$dashboard_plugins/.$dashboard_artifact.new"
     mv -f "$dashboard_plugins/.$dashboard_artifact.new" "$dashboard_plugins/$dashboard_artifact"

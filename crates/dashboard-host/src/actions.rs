@@ -224,6 +224,7 @@ fn find_launch_tab<'a>(
     preferred_session: &'a str,
     path: &Path,
     terminal: &dyn crate::terminal::TerminalHost,
+    session_only: bool,
 ) -> Result<Option<(String, u32)>, String> {
     let mut matches = std::collections::BTreeSet::new();
     // A match in the requesting session takes precedence, so unrelated
@@ -244,6 +245,9 @@ fn find_launch_tab<'a>(
             {
                 if let Some(tab) = pane.tab_id {
                     matches.insert((name.into(), tab));
+                    if session_only {
+                        break;
+                    }
                 }
             }
         }
@@ -334,16 +338,35 @@ fn launch(
         }
     }
     let orchestrator = matches!(mode, LaunchMode::Orchestrator { .. });
+    // The marker lives with the parent process, including across host reloads.
+    // Older orchestrators keep using their existing tab's normal pane placement.
+    let grid_parent = parent
+        .and_then(|parent| inventory.processes.iter().find(|p| p.pid == parent.pid))
+        .and_then(|p| process::env_value(&p.command, "ZAD_GRID_LAUNCH"));
+    let mut layout_lock = None;
     let editor = if let LaunchMode::Orchestrator { state, .. } = mode {
         let nvim = executable("nvim")?;
         let log = orchestration::log_path(state, &request.request_id);
-        fs::File::create_new(&log).map_err(|e| format!("완료 기록 생성 실패: {e}"))?;
+        layout_lock =
+            Some(fs::File::create_new(&log).map_err(|e| format!("완료 기록 생성 실패: {e}"))?);
         Some((nvim, log))
     } else {
+        if let (LaunchMode::Worker { state, .. }, Some(issuer)) = (&mode, &grid_parent) {
+            layout_lock = Some(
+                fs::File::open(orchestration::log_path(state, issuer))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         None
     };
-    let marker = format!("ZAD_LAUNCH_ID={}", request.request_id);
-    let mut args = vec![marker.into(), exe.into_os_string()];
+    if let Some(file) = &layout_lock {
+        fs2::FileExt::lock_exclusive(file).map_err(|e| e.to_string())?;
+    }
+    let mut args = vec![format!("ZAD_LAUNCH_ID={}", request.request_id).into()];
+    if orchestrator {
+        args.push(format!("ZAD_GRID_LAUNCH={}", request.request_id).into());
+    }
+    args.push(exe.into_os_string());
     args.extend(flags.iter().map(std::ffi::OsString::from));
     let (model, prompt) = match mode {
         LaunchMode::Standard => (None, String::new()),
@@ -394,33 +417,52 @@ fn launch(
     } else {
         tool
     };
-    let pane = pane_number(&deps.terminal.new_pane(
-        &SessionId(session.into()),
-        &NewPane {
-            right_of: None,
-            tab_id,
-            cwd: path.clone(),
-            title: format!(
-                "{label} · {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            no_focus: true,
-            floating: false,
-            close_on_exit: false,
-            program: "/usr/bin/env".into(),
-            args,
-        },
-    )?)?;
+    let session_id = SessionId(session.into());
+    let slots = if orchestrator {
+        let name = format!(
+            "ORCH {} · {}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            request.request_id
+        );
+        Some(
+            deps.terminal
+                .orchestration_slots(&session_id, &path, &name)?,
+        )
+    } else {
+        None
+    };
+    let tab_id = slots.map(|s| s.tab).or(tab_id);
+    let options = NewPane {
+        replace: slots.map(|s| s.parent),
+        tab_id,
+        cwd: path.clone(),
+        title: format!(
+            "{label} · {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        no_focus: true,
+        floating: false,
+        close_on_exit: false,
+        program: "/usr/bin/env".into(),
+        args,
+    };
+    let pane = pane_number(&match (mode, parent) {
+        (LaunchMode::Worker { .. }, Some(parent)) if grid_parent.is_some() => deps
+            .terminal
+            .new_worker(&session_id, &options, parent.pane_id)?,
+        _ => deps.terminal.new_pane(&session_id, &options)?,
+    })?;
     let mut locked = deps.repository.begin_request(&request.request_id)?;
     locked.store.record_launch_pane(&request.request_id, pane)?;
     locked.store.remember_directory(&directory);
     locked.commit()?;
+    drop(locked);
     if let Some((nvim, log)) = editor {
         deps.terminal
             .new_pane(
                 &SessionId(session.into()),
                 &NewPane {
-                    right_of: Some(pane),
+                    replace: slots.map(|s| s.record),
                     tab_id,
                     cwd: path,
                     title: "워커 완료 기록".into(),
@@ -709,20 +751,26 @@ fn execute(
                 session,
                 &path,
                 deps.terminal,
+                matches!(mode, LaunchMode::Orchestrator { .. }),
             )?;
             let (destination, tab) = match existing {
-                Some(target) => target,
+                Some((destination, tab)) => (destination, Some(tab)),
                 None => {
                     let project = path
                         .file_name()
                         .and_then(|name| name.to_str())
                         .filter(|name| !name.is_empty())
                         .ok_or("프로젝트 이름을 확인할 수 없습니다")?;
-                    let tab = deps.terminal.create_project_tab(
-                        &SessionId(project.into()),
-                        &path,
-                        !inventory.epochs.contains_key(project),
-                    )?;
+                    let new_session = !inventory.epochs.contains_key(project);
+                    let tab = if new_session || !matches!(mode, LaunchMode::Orchestrator { .. }) {
+                        Some(deps.terminal.create_project_tab(
+                            &SessionId(project.into()),
+                            &path,
+                            new_session,
+                        )?)
+                    } else {
+                        None
+                    };
                     (project.into(), tab)
                 }
             };
@@ -739,7 +787,7 @@ fn execute(
             launch(
                 request,
                 LaunchTarget {
-                    tab_id: Some(tab),
+                    tab_id: tab,
                     session: &destination,
                     epoch: destination_epoch,
                     directory: cwd,
@@ -822,7 +870,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.as_ref().unwrap_or(&target.session_name).clone()),
                 &NewPane {
-                    right_of: None,
+                    replace: None,
                     tab_id: None,
                     cwd: agent.cwd.into(),
                     title: "lazygit".into(),
@@ -851,7 +899,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.clone()),
                 &NewPane {
-                    right_of: None,
+                    replace: None,
                     tab_id: None,
                     cwd: pane.cwd.clone().unwrap_or(agent.cwd).into(),
                     title: "Neovim".into(),
@@ -886,7 +934,7 @@ fn execute(
             let pane = pane_number(&deps.terminal.new_pane(
                 &SessionId(session.into()),
                 &NewPane {
-                    right_of: None,
+                    replace: None,
                     tab_id: None,
                     cwd: agent.cwd.into(),
                     title: "지시 편집".into(),
@@ -1326,7 +1374,7 @@ mod tests {
         host.routing.set(true);
         let path = fs::canonicalize("/tmp").unwrap();
         assert_eq!(
-            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host).unwrap(),
+            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host, false).unwrap(),
             Some(("dev".into(), 3))
         );
         assert_eq!(*host.calls.borrow(), ["dev"]);
@@ -1335,7 +1383,7 @@ mod tests {
         let missing = tempfile::tempdir().unwrap();
         let path = fs::canonicalize(missing.path()).unwrap();
         let error =
-            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host).unwrap_err();
+            find_launch_tab(["broken", "dev"].into_iter(), "dev", &path, &host, false).unwrap_err();
         assert!(error.contains("broken") && error.contains("invalid JSON response"));
         assert_eq!(*host.calls.borrow(), ["dev", "broken"]);
     }

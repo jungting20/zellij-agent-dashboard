@@ -1,0 +1,6 @@
+layout {
+    pane split_direction="vertical" {
+        pane name="orchestrator-slot" command="/bin/cat"
+        pane name="record-slot" command="/bin/cat"
+    }
+}

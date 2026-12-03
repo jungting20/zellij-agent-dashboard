@@ -6,12 +6,13 @@
 
 ## 실행
 
-Zellij `0.45.0`, rustup의 Rust `1.88.0`과 `wasm32-wasip1` 타깃이 필요하다. 현재 호스트 어댑터의 실행 검증 환경은 macOS다.
+기본 대시보드는 Zellij `0.45.0`, 오케스트레이션 전용 탭은 `0.46.1`에서 검증했다. 빌드에는 rustup의 Rust `1.88.0`과 `wasm32-wasip1` 타깃이 필요하다. 현재 호스트 어댑터의 실행 검증 환경은 macOS다.
 
 ```sh
 rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
 rustup target add wasm32-wasip1 --toolchain 1.88.0
 ./scripts/build.sh
+./scripts/install.sh
 ./scripts/dashboard.sh SESSION_NAME
 ```
 
@@ -63,7 +64,7 @@ CLI에서는 `bash scripts/open-dashboard.sh SESSION_NAME`으로 같은 동작�
 
 대시보드에서 `Enter`로 이동하면 대상 실행을 다시 확인한 뒤 에이전트 pane으로 이동하고 대시보드 pane을 닫는다. 대상 확인에 실패하면 대시보드를 유지하고 오류를 표시한다. collector는 계속 동작하며 `Alt q`로 대시보드를 다시 열 수 있다.
 
-대시보드에서 `o`를 누르고 최근 경로를 선택하거나 Git 저장소의 절대 경로를 입력한 뒤 Enter를 누르면 Codex 오케스트레이터가 실행된다. `n`과 같은 방식으로 경로에 해당하는 기존 탭을 찾고, 없으면 프로젝트 세션에 탭을 만든다. 대시보드는 열린 상태를 유지한다. 오케스트레이터에 작업을 맡기면 `sol` 또는 `astra`를 선택하고 `codex/<슬러그>` 브랜치와 `../<저장소명>-wt/<슬러그>` worktree를 만든다. 워커는 그 worktree에서 작업을 시작한다. 대시보드에서 오케스트레이터는 `ORCH`, 워커는 그 아래에 `↳`로 표시된다.
+대시보드에서 `o`를 누르고 최근 경로를 선택하거나 Git 저장소의 절대 경로를 입력한 뒤 Enter를 누르면 Codex 오케스트레이터가 실행된다. 선택한 경로가 열린 세션을 찾고, 후보가 없으면 폴더 이름을 프로젝트 세션으로 사용한다. 실행마다 대상 세션에 새 전용 탭이 열린다. 첫 행 왼쪽에는 오케스트레이터, 오른쪽에는 프로젝트의 완료 기록을 여는 Neovim이 놓인다. 워커는 둘째 행부터 생성 순서대로 한 행에 최대 네 개씩 놓인다. 다른 탭을 보고 있어도 워커는 부모 탭에 추가된다. 대시보드는 열린 상태를 유지한다. 오케스트레이터에 작업을 맡기면 `sol` 또는 `astra`를 선택하고 `codex/<슬러그>` 브랜치와 `../<저장소명>-wt/<슬러그>` worktree를 만든다. 워커는 그 worktree에서 작업을 시작한다. 대시보드에서 오케스트레이터는 `ORCH`, 워커는 그 아래에 `↳`로 표시된다.
 
 세션 이름을 변경하면 macOS/Linux 호스트가 현재 Unix socket의 서버 PID를 확인해 새 이름으로 수집·이동한다. 기존 프로세스의 환경변수와 서버 argv에는 옛 이름이 남으므로 프로세스의 서버 조상과 함께 확인한다. 같은 실행의 작업 상태, 감지 출처, 고정·별칭은 유지하며 이전 이름의 조작 대상은 거절한다. 상태 파일 형식 변경은 없고, 기존 설치본에서 옛 이름이 남았다면 새 host 설치 후 collector 갱신과 대시보드 `R` 또는 재열기로 복구한다.
 
@@ -81,7 +82,7 @@ working(또는 compact) 중 `i`로 보낸 지시는 에이전트별 예약 큐�
 
 `Q`에서 진행 상태와 대기 목록을 확인한다. Enter는 전체 내용 보기, `d`는 선택한 대기 항목 취소다. 전송 결과 불명확·작업 실패·시작 확인 시간 초과 시 자동 진행과 재전송을 멈춘다. 실제 에이전트에서 전송 여부를 확인한 뒤 `Q` → `r`의 확인 메뉴에서 재개하면 불명확한 항목은 다시 보내지 않고 다음 예약부터 진행한다. 전송/실행 중인 항목은 `d`로 취소하거나 중단하지 않는다. collector reload 후 큐는 보존되며, 에이전트가 종료·교체되면 이전 예약을 새 실행에 전달하지 않는다. 화면 관측 사이에 짧은 작업이 끝나 시작을 확인하지 못한 경우에도 자동 추정 대신 확인 대기로 멈춘다.
 
-각 컴퓨터에서 `bash scripts/build.sh && bash scripts/install.sh`를 실행하면 WASM과 해당 컴퓨터용 host를 `~/.config/zellij/plugins/`에 함께 설치한다. Zellij `config.kdl`의 기존 `plugins` 블록에 아래 별칭을 추가한다.
+각 컴퓨터에서 `bash scripts/build.sh && bash scripts/install.sh`를 실행하면 WASM과 해당 컴퓨터용 host를 `~/.config/zellij/plugins/`에 함께 설치한다. 전용 레이아웃 `agent-dashboard-orchestration.kdl`과 같은 이름의 `.swap.kdl`은 `~/.config/zellij/layouts/`에 설치한다. Zellij `config.kdl`의 기존 `plugins` 블록에 아래 별칭을 추가한다.
 
 ```kdl
 plugins {
