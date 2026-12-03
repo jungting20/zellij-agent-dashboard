@@ -21,6 +21,10 @@ pub enum Status {
 }
 
 impl Status {
+    pub fn allows_merge_instruction(self) -> bool {
+        matches!(self, Self::Idle | Self::Done)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Failed => "failed",

@@ -234,7 +234,9 @@ impl Dashboard {
             .agents
             .iter()
             .filter(|a| {
-                a.parent_id.as_ref() == Some(&parent.agent_id) && a.liveness == Liveness::Live
+                a.parent_id.as_ref() == Some(&parent.agent_id)
+                    && a.liveness == Liveness::Live
+                    && (!merge || (!a.ended && a.status.allows_merge_instruction()))
             })
             .map(|a| {
                 (
@@ -244,7 +246,12 @@ impl Dashboard {
             })
             .collect();
         if menu.options.is_empty() {
-            menu.error = "자식 worktree 에이전트가 없습니다".into();
+            menu.error = if merge {
+                "병합 지시를 보낼 idle/done 자식 worktree가 없습니다"
+            } else {
+                "자식 worktree 에이전트가 없습니다"
+            }
+            .into();
         }
     }
 
@@ -284,6 +291,19 @@ impl Dashboard {
         }
         if menu.busy {
             return;
+        }
+        if menu.kind == MenuKind::Merge && key.key_modifiers.is_empty() {
+            match key.bare_key {
+                BareKey::Char('a') => {
+                    menu.select_all_merge_candidates();
+                    return;
+                }
+                BareKey::Char(' ') => {
+                    menu.toggle_merge_candidate();
+                    return;
+                }
+                _ => {}
+            }
         }
         if menu.kind == MenuKind::Result {
             match key.bare_key {
@@ -569,7 +589,7 @@ impl Dashboard {
                         }
                     }
                 }
-                MenuKind::Children | MenuKind::Merge => {
+                MenuKind::Children => {
                     let child = chosen.and_then(|id| {
                         self.snapshot
                             .as_ref()?
@@ -579,12 +599,36 @@ impl Dashboard {
                             .map(|a| a.identity.clone())
                     });
                     if let Some(child) = child {
-                        if kind == MenuKind::Children {
-                            self.host("resolve", Some(&child.agent_id), "focus");
-                            self.view.menu = None;
-                        } else if let Some(parent) = target {
-                            self.submit(Action::Merge { parent, child });
-                        }
+                        self.host("resolve", Some(&child.agent_id), "focus");
+                        self.view.menu = None;
+                    }
+                }
+                MenuKind::Merge => {
+                    let (Some(parent), Some(snapshot)) = (target, self.snapshot.as_ref()) else {
+                        return;
+                    };
+                    let children: Option<Vec<_>> = menu
+                        .merge_candidates()
+                        .into_iter()
+                        .map(|id| {
+                            snapshot
+                                .agents
+                                .iter()
+                                .find(|a| a.identity.agent_id == id)
+                                .map(|a| a.identity.clone())
+                        })
+                        .collect();
+                    let Some(mut children) = children else {
+                        menu.error = "병합 후보가 변경되었습니다. 메뉴를 다시 여세요".into();
+                        return;
+                    };
+                    match children.len() {
+                        0 => {}
+                        1 => self.submit(Action::Merge {
+                            parent,
+                            child: children.remove(0),
+                        }),
+                        _ => self.submit(Action::MergeChildren { parent, children }),
                     }
                 }
                 MenuKind::Requests => {
