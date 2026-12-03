@@ -139,6 +139,15 @@ show_startup_tips false
 show_release_notes false
 {alias_block}keybinds {{
     shared_except "locked" {{
+        bind "Alt q" {{
+            MessagePlugin "{plugin_url}" {{
+                mode "collector"
+                host_path "{host_path}"
+                state_dir "{state_path}"
+                name "agent-dashboard-open"
+            }}
+            SwitchToMode "normal"
+        }}
         bind "Alt u" {{
             MessagePlugin "{plugin_url}" {{
                 mode "collector"
@@ -430,6 +439,68 @@ fn main() {
             # Keep paths short enough for the popup to display them in full.
             with tempfile.TemporaryDirectory(prefix="zad-dir-", dir="/tmp") as projects:
                 projects = Path(projects).resolve()
+                (directory / "zoxide-list").write_text(f"{Path.home()}\n")
+                call(first, "action", "new-tab", "--cwd", str(projects))
+
+                def current_panes():
+                    return json.loads(call(first, "action", "list-panes", "--all", "--json"))
+
+                def focused_pane():
+                    return call(first, "action", "list-clients").splitlines()[1].split()[1]
+
+                def floating_dashboard():
+                    focused = focused_pane()
+                    return next((f'plugin_{p["id"]}' for p in current_panes()
+                                 if p["is_plugin"] and p["is_floating"]
+                                 and p["title"] == "Agent Dashboard" and f'plugin_{p["id"]}' == focused), None)
+
+                def terminal_in(expected):
+                    focused = focused_pane()
+                    return next((p for p in current_panes() if not p["is_plugin"]
+                                 and f'terminal_{p["id"]}' == focused
+                                 and p.get("pane_cwd") == str(expected)), None)
+
+                def check_picker_headings(dashboard, expected):
+                    for key, title in (("o", "새 Codex 오케스트레이터"), ("n", "새 에이전트")):
+                        os.write(clients[0].fd, key.encode())
+
+                        def heading():
+                            frame = dashboard_frame(first, dashboard)
+                            row = re.search(r"│ > (/[^\n]+?) +│", frame)
+                            return row.group(1) if title in frame and row else None
+
+                        actual = wait_for(f"{key} shows a selected directory", heading)
+                        assert actual == str(expected), f"{key}: expected {expected}, got {actual}"
+                        print(f"PASS {key} first directory: {actual}", flush=True)
+                        os.write(clients[0].fd, b"\x1b[27u")
+                        wait_for(f"Escape closes {key} picker",
+                                 lambda: title not in dashboard_frame(first, dashboard))
+
+                for expected in (projects, Path.home()):
+                    if expected == Path.home():
+                        call(first, "action", "write-chars", "--pane-id", source_terminal,
+                             f"cd {shlex.quote(str(expected))}")
+                        call(first, "action", "write", "--pane-id", source_terminal, "13")
+                    origin = wait_for(f"focused shell cwd is {expected}", lambda: terminal_in(expected))
+                    source_terminal = f"terminal_{origin['id']}"
+                    os.write(clients[0].fd, b"\x1bq")
+                    opened = wait_for("Alt+q focuses the floating dashboard", floating_dashboard)
+                    if expected == projects:
+                        shortcut_dashboard = opened
+                    else:
+                        assert opened == shortcut_dashboard
+                    print(f"Source {source_terminal}: {origin['pane_cwd']}", flush=True)
+                    check_picker_headings(opened, expected)
+                    call(first, "action", "hide-floating-panes")
+                call(first, "action", "close-pane", "--pane-id", shortcut_dashboard)
+
+                # The shell launcher still uses its own working directory.
+                subprocess.run([str(host), "--state-dir", str(state), "open-dashboard", first],
+                               stdin=subprocess.DEVNULL, cwd=projects, check=True, timeout=8)
+                opened = wait_for("host CLI opens the dashboard", floating_dashboard)
+                check_picker_headings(opened, projects)
+                call(first, "action", "close-pane", "--pane-id", opened)
+
                 for key, kind, action in (("n", "Recent", "launch"),
                                           ("o", "OrchestratorDirectory", "launch_orchestrator")):
                     for present in (False, True):
@@ -443,9 +514,14 @@ fn main() {
                         (directory / "zoxide-list").write_text("\n".join(map(str, candidates)) + "\n")
                         # Give the launch adapters a destination in an owned session.
                         call(first, "action", "new-tab", "--cwd", str(project))
-                        call(first, "action", "go-to-tab", "1")
-                        dashboard = call(first, "plugin", "--configuration", f"mode=dashboard,{base_config}",
-                                         "--skip-plugin-cache", "--", f"file:{wasm}", cwd=project).strip()
+                        if present:
+                            call(first, "action", "go-to-tab", "1")
+                            dashboard = call(first, "plugin", "--configuration", f"mode=dashboard,{base_config}",
+                                             "--skip-plugin-cache", "--", f"file:{wasm}", cwd=project).strip()
+                        else:
+                            wait_for(f"focused terminal is in {project}", lambda: terminal_in(project))
+                            os.write(clients[0].fd, b"\x1bq")
+                            dashboard = wait_for("Alt+q opens dashboard in the project tab", floating_dashboard)
 
                         def dashboard_menu(menu):
                             return any(f'plugin_{p["plugin_id"]}' == dashboard and p["revision"] is not None
@@ -481,7 +557,7 @@ fn main() {
                             (r for r in host_call("requests") if r["state"] == "succeeded"
                              and r["request"]["action"]["kind"] == action
                              and r["request"]["action"]["cwd"] == str(project)), None))
-                        wait_for("fixture starts in selected directory", lambda: (project / "launch-args.log").exists())
+                        wait_for(f"fixture starts in {project}", lambda: (project / "launch-args.log").exists())
                         call(first, "action", "close-pane", "--pane-id", f'terminal_{request["pane_id"]}')
                         call(first, "action", "close-pane", "--pane-id", dashboard)
             print(f"PASS directory selection with {wasm} in {first}", flush=True)
