@@ -110,6 +110,7 @@ impl Dashboard {
             MenuKind::Input => "프롬프트 · working 중 자동 예약",
             MenuKind::Queue => "예약 입력 큐",
             MenuKind::QueueResume => "예약 재개 확인",
+            MenuKind::Close => "선택한 pane을 종료할까요?",
             MenuKind::Alias => "태그",
             MenuKind::Recent => "새 에이전트",
             MenuKind::OrchestratorDirectory => "새 Codex 오케스트레이터",
@@ -118,6 +119,15 @@ impl Dashboard {
             _ => "작업",
         };
         let mut menu = Menu::new(kind, title, agent.as_ref().map(|a| a.identity.clone()));
+        if let (MenuKind::Close, Some(target)) = (kind, menu.target.as_ref()) {
+            menu.options = vec![
+                ("취소".into(), "no".into()),
+                (
+                    format!("{} · pane {} 종료", target.session_name, target.pane_id),
+                    "yes".into(),
+                ),
+            ];
+        }
         if kind == MenuKind::Add {
             menu.options = vec![
                 ("a: 에이전트 추가".into(), "agent".into()),
@@ -186,6 +196,9 @@ impl Dashboard {
             menu.busy = true;
             menu.request_id = Some(request.request_id.clone());
             menu.error.clear();
+        }
+        if let Action::Close { target } = &request.action {
+            self.closing_selection = Some(target.agent_id.clone());
         }
         self.active_request = Some(request);
         self.action_pending = true;
@@ -371,6 +384,7 @@ impl Dashboard {
             }
         }
         let shortcut = match (menu.kind, key.bare_key) {
+            (MenuKind::Close, BareKey::Char('y')) if key.key_modifiers.is_empty() => Some("yes"),
             (MenuKind::Add, BareKey::Char('a')) => Some("agent"),
             (MenuKind::Add, BareKey::Char('t')) => Some("tag"),
             (MenuKind::Worktree, key) => match key {
@@ -388,6 +402,10 @@ impl Dashboard {
             let target = menu.target.clone();
             let chosen = shortcut.map(String::from).or_else(|| menu.chosen());
             match kind {
+                MenuKind::Close => match (chosen.as_deref(), target) {
+                    (Some("yes"), Some(target)) => self.submit(Action::Close { target }),
+                    _ => self.view.menu = None,
+                },
                 MenuKind::Add => {
                     let next = match chosen.as_deref() {
                         Some("agent") => MenuKind::Recent,
@@ -759,6 +777,12 @@ impl Dashboard {
                     return;
                 }
                 self.active_request = None;
+                if kind != "history-result"
+                    && result.state != RequestState::Succeeded
+                    && matches!(result.request.action, Action::Close { .. })
+                {
+                    self.closing_selection = None;
+                }
                 self.message = result.message.clone();
                 if matches!(result.request.action, Action::Editor { .. })
                     && result.state == RequestState::Succeeded

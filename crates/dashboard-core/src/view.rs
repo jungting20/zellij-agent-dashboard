@@ -94,6 +94,18 @@ impl View {
     }
 
     pub fn reconcile_selection(&mut self, snapshot: &Snapshot) {
+        self.reconcile_selection_at(snapshot, None);
+    }
+
+    pub fn reconcile_selection_after_close(&mut self, before: &Snapshot, snapshot: &Snapshot) {
+        let index = self
+            .rows(before)
+            .iter()
+            .position(|a| Some(&a.identity.agent_id) == self.selected_id.as_ref());
+        self.reconcile_selection_at(snapshot, index);
+    }
+
+    fn reconcile_selection_at(&mut self, snapshot: &Snapshot, close_index: Option<usize>) {
         let rows = self.rows(snapshot);
         if !rows
             .iter()
@@ -105,7 +117,9 @@ impl View {
                 rows.iter()
                     .find(|a| a.identity.session_name == self.source_session)
             };
-            self.selected_id = preferred
+            self.selected_id = close_index
+                .and_then(|index| rows.get(index.min(rows.len().saturating_sub(1))))
+                .or(preferred)
                 .or_else(|| rows.first())
                 .map(|a| a.identity.agent_id.clone());
         }
@@ -268,9 +282,9 @@ impl View {
         let footer = vec![
             Line::color(rule, color, false),
             Line::plain(if width >= 75 {
-                "S 세션 고정 Space 개별 고정  Tab working p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 d 종료 Enter 이동 b 이전 R 갱신 q 닫기"
+                "q pane 종료 Esc 닫기 S 세션 고정 Space 개별 고정 Tab working p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Enter 이동 b 이전 R 갱신"
             } else {
-                "S 세션 고정 Space 개별 고정 Tab working Enter 이동 b 이전 / 검색 q 닫기"
+                "q pane 종료 Esc 닫기 S 세션 고정 Space 개별 고정 Tab working Enter 이동 b 이전 / 검색"
             }),
         ];
         if height < 3 {
@@ -1169,6 +1183,40 @@ mod tests {
         view.query = "no matches".into();
         view.reconcile_selection(&snapshot);
         assert_eq!(view.selected_id, None);
+    }
+
+    #[test]
+    fn closed_selection_keeps_its_position_through_refresh() {
+        for (count, closed, expected) in [
+            (40, "agent-25", Some("agent-26")),
+            (40, "agent-39", Some("agent-38")),
+            (1, "agent-0", None),
+        ] {
+            let mut before = populated();
+            before.agents.retain(|a| a.identity.pane_id < count);
+            let mut view = View {
+                selected_id: Some(closed.into()),
+                ..View::default()
+            };
+            view.reconcile_selection(&before);
+            let highlight = |view: &View, snapshot: &Snapshot| {
+                view.render_plain(snapshot, 12, 100, "Connected")
+                    .iter()
+                    .position(|line| line.starts_with('>'))
+            };
+            let before_highlight = highlight(&view, &before);
+            assert!(before_highlight.is_some());
+            let mut after = before.clone();
+            after.agents.retain(|a| a.identity.agent_id != closed);
+
+            view.reconcile_selection_after_close(&before, &before);
+            assert_eq!(view.selected_id.as_deref(), Some(closed));
+            view.reconcile_selection_after_close(&before, &after);
+            assert_eq!(view.selected_id.as_deref(), expected);
+            view.reconcile_selection(&after);
+            assert_eq!(view.selected_id.as_deref(), expected);
+            assert_eq!(highlight(&view, &after), expected.and(before_highlight));
+        }
     }
 
     #[test]

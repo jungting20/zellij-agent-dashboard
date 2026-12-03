@@ -17,6 +17,7 @@ enum PinUpdate {
 #[derive(Default)]
 pub struct Dashboard {
     active_request: Option<dashboard_core::ActionRequest>,
+    closing_selection: Option<String>,
     action_pending: bool,
     request_serial: u64,
     started_ns: u128,
@@ -384,7 +385,8 @@ fi"#,
                     self.submit(dashboard_core::Action::Close { target });
                 }
             }
-            BareKey::Char('q') | BareKey::Esc => close_self(),
+            BareKey::Char('q') if key.key_modifiers.is_empty() => self.open_menu(MenuKind::Close),
+            BareKey::Esc => close_self(),
             BareKey::Char('/') => self.view.searching = true,
             BareKey::Char('r') | BareKey::Char('R') => self.refresh(),
             BareKey::Tab => {
@@ -613,6 +615,11 @@ impl ZellijPlugin for Dashboard {
                     }
                     if matches!(kind, "action" | "action-status" | "history-result") {
                         self.action_pending = false;
+                        if self.active_request.as_ref().is_some_and(|request| {
+                            matches!(request.action, dashboard_core::Action::Close { .. })
+                        }) {
+                            self.closing_selection = None;
+                        }
                         self.active_request = None;
                     }
                     if kind == "edited" {
@@ -656,7 +663,18 @@ impl ZellijPlugin for Dashboard {
                     match serde_json::from_slice::<Snapshot>(&stdout) {
                         Ok(snapshot) if snapshot.schema_version == SCHEMA_VERSION => {
                             if !self.view.source_session.is_empty() {
-                                self.view.reconcile_selection(&snapshot);
+                                match (&self.closing_selection, &self.snapshot) {
+                                    (Some(closing), Some(before))
+                                        if self.view.selected_id.as_ref() == Some(closing) =>
+                                    {
+                                        self.view
+                                            .reconcile_selection_after_close(before, &snapshot);
+                                    }
+                                    _ => self.view.reconcile_selection(&snapshot),
+                                }
+                                if self.closing_selection != self.view.selected_id {
+                                    self.closing_selection = None;
+                                }
                             }
                             self.message = if snapshot.now_ms.saturating_sub(snapshot.last_scan_ms)
                                 >= 10_000
