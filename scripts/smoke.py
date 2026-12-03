@@ -766,6 +766,19 @@ fn main() {
             pane_rows = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
             reference_row = next(p for p in pane_rows if p["id"] == int(reference.split("_")[-1]) and not p["is_plugin"])
             assert parent["pane"]["tab_id"] != reference_row["tab_id"]
+
+            def verify_tab_bar(tab_id, panes):
+                tiled = [p for p in panes if p["tab_id"] == tab_id
+                         and not p["is_floating"] and not p["is_suppressed"]]
+                bars = [p for p in tiled if p["is_plugin"] and p["plugin_url"] == "zellij:compact-bar"]
+                assert len(bars) == 1, f"expected one compact bar in tab {tab_id}, found {len(bars)}"
+                bar = bars[0]
+                terminals = [p for p in tiled if not p["is_plugin"]]
+                assert bar["pane_rows"] == 1 and bar["pane_x"] == 0, bar
+                assert bar["pane_y"] == max(p["pane_y"] + p["pane_rows"] for p in terminals), bar
+                assert bar["pane_columns"] == max(p["pane_x"] + p["pane_columns"] for p in terminals), bar
+
+            verify_tab_bar(parent["pane"]["tab_id"], pane_rows)
             wait_for("o returns to the dashboard after launch", lambda: any(
                 p["menu"] is None for p in ping(first, "dashboard")))
             def adjacent_log(session, orch_pane):
@@ -862,6 +875,7 @@ fn main() {
 
             def verify_grid(worker_paths):
                 panes = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
+                verify_tab_bar(parent["pane"]["tab_id"], panes)
                 tiled = sorted((p for p in panes if not p["is_plugin"] and not p["is_floating"]
                                 and p["tab_id"] == parent["pane"]["tab_id"]),
                                key=lambda p: (p["pane_y"], p["pane_x"]))
