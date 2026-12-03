@@ -76,14 +76,22 @@ impl Dashboard {
         }
         self.window_check_pending = false;
         self.window_requested = false;
-        if clients.iter().map(|c| c.client_id).min() != self.client_id {
+        let Some(client) = clients.iter().min_by_key(|c| c.client_id) else {
+            return;
+        };
+        if Some(client.client_id) != self.client_id {
             return;
         }
         self.window_pending = true;
-        self.host(
-            "open-dashboard",
-            Some(&self.view.source_session),
-            "open-dashboard",
+        let mut args = vec!["open-dashboard", &self.view.source_session];
+        let pane_id;
+        if let PaneId::Terminal(id) = client.pane_id {
+            pane_id = id.to_string();
+            args.push(&pane_id);
+        }
+        self.run_host(
+            &args,
+            BTreeMap::from([("kind".into(), "open-dashboard".into())]),
         );
     }
 
@@ -734,6 +742,19 @@ impl ZellijPlugin for Dashboard {
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
         match message.name.as_str() {
+            "agent-dashboard-source-cwd" if !self.collector => {
+                let target = message.args.get("plugin_id").and_then(|id| id.parse().ok());
+                if let (Some(target), PipeSource::Cli(pipe_id)) = (target, message.source) {
+                    if Some(target) == self.plugin_id {
+                        if let Some(cwd) =
+                            message.payload.filter(|cwd| Path::new(cwd).is_absolute())
+                        {
+                            self.initial_cwd = Some(cwd);
+                        }
+                        unblock_cli_pipe_input(&pipe_id);
+                    }
+                }
+            }
             "agent-dashboard-open" if self.collector && message.is_private => {
                 if !self.window_pending {
                     self.window_requested = true;

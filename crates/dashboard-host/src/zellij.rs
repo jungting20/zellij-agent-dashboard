@@ -4,7 +4,7 @@ use crate::{
     terminal::{NewPane, PaneId, SessionId, TerminalHost, TerminalPane},
 };
 use serde::Deserialize;
-use std::{ffi::OsString, time::Duration};
+use std::{ffi::OsString, path::Path, time::Duration};
 
 pub struct ZellijCli<'a> {
     executable: OsString,
@@ -15,9 +15,10 @@ impl<'a> ZellijCli<'a> {
     pub fn open_dashboard(
         &self,
         session: &SessionId,
-        wasm: &std::path::Path,
-        host: &std::path::Path,
-        state: &std::path::Path,
+        wasm: &Path,
+        host: &Path,
+        state: &Path,
+        source_pane: Option<u32>,
     ) -> Result<(), String> {
         for path in [wasm, host, state] {
             if !path.is_absolute() || path.to_string_lossy().contains(',') {
@@ -32,17 +33,40 @@ impl<'a> ZellijCli<'a> {
         );
         let bytes = self.action(
             session,
-            vec!["list-panes".into(), "--json".into()],
+            vec!["list-panes".into(), "--all".into(), "--json".into()],
             Duration::from_millis(1200),
             1024 * 1024,
         )?;
         let panes: Vec<CliPane> = parse_panes(session, &bytes)?;
-        if panes.iter().any(|pane| {
+        let source_cwd = panes
+            .iter()
+            .find(|pane| !pane.is_plugin && Some(pane.id) == source_pane)
+            .and_then(|pane| pane.pane_cwd.as_deref())
+            .filter(|cwd| Path::new(cwd).is_absolute() && Path::new(cwd).is_dir());
+        if let Some(dashboard) = panes.iter().find(|pane| {
             pane.is_plugin
                 && pane.is_floating
                 && !pane.is_suppressed
                 && pane.plugin_url.as_deref() == Some(&url)
         }) {
+            if let Some(cwd) = source_cwd {
+                // An existing plugin retains its original CWD. Update the
+                // directory picker before giving the window focus.
+                let _ = self.action(
+                    session,
+                    vec![
+                        "pipe".into(),
+                        "--name".into(),
+                        "agent-dashboard-source-cwd".into(),
+                        "--args".into(),
+                        format!("plugin_id={}", dashboard.id).into(),
+                        "--".into(),
+                        cwd.into(),
+                    ],
+                    Duration::from_millis(700),
+                    128 * 1024,
+                );
+            }
             self.action(
                 session,
                 vec![
@@ -56,34 +80,33 @@ impl<'a> ZellijCli<'a> {
                 Duration::from_secs(5),
                 128 * 1024,
             )?;
-        } else {
-            command::output(
-                self.runner,
-                CommandSpec::new(
-                    self.executable.clone(),
-                    Some(Duration::from_secs(5)),
-                    128 * 1024,
-                )
-                .args([
-                    "--session",
-                    &session.0,
-                    "plugin",
-                    "--floating",
-                    "--x",
-                    "5%",
-                    "--y",
-                    "5%",
-                    "--width",
-                    "90%",
-                    "--height",
-                    "90%",
-                    "--configuration",
-                    &configuration,
-                    "--",
-                    &url,
-                ]),
-            )?;
+            return Ok(());
         }
+        let mut launch = CommandSpec::new(
+            self.executable.clone(),
+            Some(Duration::from_secs(5)),
+            128 * 1024,
+        )
+        .args([
+            "--session",
+            &session.0,
+            "plugin",
+            "--floating",
+            "--x",
+            "5%",
+            "--y",
+            "5%",
+            "--width",
+            "90%",
+            "--height",
+            "90%",
+            "--configuration",
+            &configuration,
+            "--",
+            &url,
+        ]);
+        launch.cwd = source_cwd.map(Into::into);
+        command::output(self.runner, launch)?;
         Ok(())
     }
 
@@ -839,7 +862,7 @@ mod tests {
         let wasm = std::path::Path::new("/app/agent-dashboard.wasm");
         let executable = std::path::Path::new("/app/dashboard-host");
         let state = std::path::Path::new("/state");
-        host.open_dashboard(&session, wasm, executable, state)
+        host.open_dashboard(&session, wasm, executable, state, None)
             .unwrap();
         let args = argv(&runner);
         assert_eq!(args[2], "plugin");
@@ -849,7 +872,7 @@ mod tests {
 
         runner.calls.borrow_mut().clear();
         *runner.response.borrow_mut() = Ok(br#"[{"id":4,"is_plugin":true,"is_floating":true,"plugin_url":"file:/app/agent-dashboard.wasm"}]"#.to_vec());
-        host.open_dashboard(&session, wasm, executable, state)
+        host.open_dashboard(&session, wasm, executable, state, None)
             .unwrap();
         assert_eq!(argv(&runner)[3], "launch-or-focus-plugin");
         assert_eq!(runner.calls.borrow().len(), 2);
@@ -857,7 +880,7 @@ mod tests {
         runner.calls.borrow_mut().clear();
         *runner.response.borrow_mut() = Ok(b"invalid inventory".to_vec());
         assert!(host
-            .open_dashboard(&session, wasm, executable, state)
+            .open_dashboard(&session, wasm, executable, state, None)
             .is_err());
         assert_eq!(runner.calls.borrow().len(), 1);
     }
