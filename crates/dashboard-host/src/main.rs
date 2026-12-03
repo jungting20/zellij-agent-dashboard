@@ -162,7 +162,7 @@ fn run(
             deps,
         )?),
         "help" | "--help" => {
-            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
+            println!("dashboard-host [--state-dir /path] <scan|snapshot|next JSON|resolve ID|pin ID true/false|pin-session SESSION_EPOCH true/false|preview ID|spawn-worker --orchestrator ID --model sol|astra --cwd PATH (--prompt TEXT|--prompt-file PATH)|worker-list --orchestrator ID|worker-read --orchestrator ID --worker AGENT_ID|hook --tool claude|hook-config>");
             Ok(())
         }
         "hook-config" => json(&hooks::claude_config(
@@ -179,6 +179,22 @@ fn run(
         }
         "scan" => json(&collector::scan(deps)?),
         "snapshot" => json(&deps.repository.snapshot(now_ms())?),
+        "pin-session" => {
+            let epoch = args.get(1).ok_or("pin-session requires a session epoch")?;
+            let pinned = args
+                .get(2)
+                .ok_or("pin-session requires true or false")?
+                .parse::<bool>()
+                .map_err(|_| "pin-session requires true or false")?;
+            let inventory = process::inventory(deps.runner)?;
+            if !inventory.epochs.values().any(|current| current == epoch) {
+                return Err("session changed or exited; refresh the list".into());
+            }
+            let mut locked = deps.repository.begin_runtime()?;
+            locked.store.set_session_pinned(epoch, pinned);
+            locked.commit()?;
+            json(&())
+        }
         "pin" => {
             let id = args.get(1).ok_or("pin requires an agent ID")?;
             let pinned = args

@@ -157,10 +157,11 @@ pub fn next_agent(
         let target = candidate.identity.clone();
         if let Ok(agent) = checked(&target, deps) {
             let fresh = deps.repository.snapshot(now_ms())?;
-            let pinned = dashboard_core::view::View::default()
-                .panel_rows(&fresh, true)
-                .iter()
-                .any(|a| a.identity == agent.identity);
+            let pinned = fresh.agents.iter().any(|a| {
+                a.identity == agent.identity
+                    && a.visible()
+                    && dashboard_core::view::individually_pinned(&fresh, a)
+            });
             if request.filter.matches(&agent, pinned) {
                 return Ok(Some(agent));
             }

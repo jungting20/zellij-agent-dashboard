@@ -5,7 +5,7 @@ use crate::{
 use std::collections::BTreeSet;
 use unicode_width::UnicodeWidthStr;
 
-// Match zellij-with-codeagent's terminal palette and panel proportions.
+// Match zellij-with-codeagent's terminal palette.
 const GREEN: u8 = 42;
 const RED: u8 = 196;
 const BLUE: u8 = 39;
@@ -21,15 +21,12 @@ pub struct View {
     pub selected_id: Option<String>,
     pub query: String,
     pub searching: bool,
-    /// Focused area, also the visible panel in narrow terminals.
-    pub pinned_only: bool,
     pub source_session: String,
     pub output: Option<PaneOutput>,
     pub instruction_open: bool,
     pub instruction_offset: usize,
     instruction_text: String,
     instruction_at: Option<u64>,
-    selections: [Option<String>; 2],
     initial_selection_done: bool,
 }
 
@@ -62,85 +59,57 @@ impl View {
                     .to_lowercase()
                     .contains(&query)
             })
+            .map(|a| (a, hierarchy_root(snapshot, a, true)))
             .collect();
-        rows.sort_by_key(|a| {
-            let root = hierarchy_root(snapshot, a);
+        rows.sort_by_key(|&(a, root)| {
             (
-                !root.pinned,
-                root.identity.session_name.as_str(),
+                !snapshot.pinned_sessions.contains(&a.identity.session_epoch),
+                a.identity.session_name.as_str(),
+                a.identity.session_epoch.as_str(),
                 root.pane.tab_id,
                 root.pane.tab_name.as_str(),
+                !root.pinned,
                 a.liveness != Liveness::Live,
                 a.status.rank(),
                 a.identity.pane_id,
                 a.identity.agent_id.as_str(),
             )
         });
-        // Place descendants immediately after their parent; malformed cycles
-        // still appear exactly once and never hang the renderer.
-        let mut ordered = Vec::new();
+        let mut ordered = Vec::with_capacity(rows.len());
         let mut visited = BTreeSet::new();
-        let roots: Vec<_> = rows
-            .iter()
-            .copied()
-            .filter(|a| {
-                !rows.iter().any(|p| {
+        for group in rows.chunk_by(|&(_, a), &(_, b)| same_session(a, b) && same_tab(a, b)) {
+            let agents: Vec<_> = group.iter().map(|&(a, _)| a).collect();
+            let roots = agents.iter().copied().filter(|a| {
+                !agents.iter().any(|p| {
                     a.parent_id.as_deref() == Some(p.identity.agent_id.as_str())
                         && p.identity.agent_id != a.identity.agent_id
                 })
-            })
-            .collect();
-        for agent in roots.into_iter().chain(rows.iter().copied()) {
-            visit(agent, &rows, &mut ordered, &mut visited);
+            });
+            // Malformed cycles stay in their own group and appear exactly once.
+            for agent in roots.chain(agents.iter().copied()) {
+                visit(agent, &agents, &mut ordered, &mut visited);
+            }
         }
         ordered
     }
 
-    pub fn panel_rows<'a>(&self, snapshot: &'a Snapshot, pinned: bool) -> Vec<&'a Agent> {
-        self.rows(snapshot)
-            .into_iter()
-            .filter(|a| hierarchy_root(snapshot, a).pinned == pinned)
-            .collect()
-    }
-
     pub fn reconcile_selection(&mut self, snapshot: &Snapshot) {
-        if !self.initial_selection_done {
-            let rows = self.rows(snapshot);
-            if let Some(agent) = rows
-                .iter()
-                .find(|a| a.identity.session_name == self.source_session)
+        let rows = self.rows(snapshot);
+        if !rows
+            .iter()
+            .any(|a| Some(&a.identity.agent_id) == self.selected_id.as_ref())
+        {
+            let preferred = if self.initial_selection_done {
+                None
+            } else {
+                rows.iter()
+                    .find(|a| a.identity.session_name == self.source_session)
+            };
+            self.selected_id = preferred
                 .or_else(|| rows.first())
-            {
-                if self.selected_id.is_none() {
-                    self.pinned_only = hierarchy_root(snapshot, agent).pinned;
-                    self.selected_id = Some(agent.identity.agent_id.clone());
-                }
-                self.initial_selection_done = true;
-            }
+                .map(|a| a.identity.agent_id.clone());
         }
-        for pinned in [false, true] {
-            let at = usize::from(pinned);
-            let rows = self.panel_rows(snapshot, pinned);
-            if pinned == self.pinned_only {
-                if rows
-                    .iter()
-                    .any(|a| Some(&a.identity.agent_id) == self.selected_id.as_ref())
-                {
-                    self.selections[at] = self.selected_id.clone();
-                } else {
-                    self.selected_id = self.selections[at]
-                        .clone()
-                        .filter(|id| rows.iter().any(|a| &a.identity.agent_id == id))
-                        .or_else(|| rows.first().map(|a| a.identity.agent_id.clone()));
-                    self.selections[at] = self.selected_id.clone();
-                }
-            } else if !rows
-                .iter()
-                .any(|a| Some(&a.identity.agent_id) == self.selections[at].as_ref())
-            {
-                self.selections[at] = rows.first().map(|a| a.identity.agent_id.clone());
-            }
-        }
+        self.initial_selection_done |= !rows.is_empty();
         if self
             .output
             .as_ref()
@@ -150,19 +119,8 @@ impl View {
         }
     }
 
-    pub fn toggle_panel(&mut self, snapshot: &Snapshot) {
-        self.focus_panel(snapshot, !self.pinned_only);
-    }
-
-    pub fn focus_panel(&mut self, snapshot: &Snapshot, pinned: bool) {
-        self.selections[usize::from(self.pinned_only)] = self.selected_id.clone();
-        self.pinned_only = pinned;
-        self.selected_id = self.selections[usize::from(pinned)].clone();
-        self.reconcile_selection(snapshot);
-    }
-
     pub fn select(&mut self, snapshot: &Snapshot, delta: isize) {
-        let rows = self.panel_rows(snapshot, self.pinned_only);
+        let rows = self.rows(snapshot);
         if rows.is_empty() {
             self.selected_id = None;
             return;
@@ -178,8 +136,6 @@ impl View {
 
     pub fn select_number(&mut self, snapshot: &Snapshot, number: usize) {
         if let Some(agent) = self.rows(snapshot).get(number) {
-            self.selections[usize::from(self.pinned_only)] = self.selected_id.clone();
-            self.pinned_only = hierarchy_root(snapshot, agent).pinned;
             self.selected_id = Some(agent.identity.agent_id.clone());
             self.reconcile_selection(snapshot);
         }
@@ -234,7 +190,6 @@ impl View {
         if height == 0 || width == 0 {
             return Vec::new();
         }
-        let wide = width >= 100;
         let width = width.saturating_sub(1).max(1);
         let live = snapshot.now_ms.saturating_sub(snapshot.last_scan_ms) < 10_000;
         let all = self.rows(snapshot);
@@ -257,31 +212,11 @@ impl View {
         let instruction =
             self.instruction_preview(snapshot, body_height.saturating_sub(3).min(4), width);
         body_height = body_height.saturating_sub(instruction.len()).max(1);
-        let required = if wide {
-            self.display_rows(snapshot, true)
-                .len()
-                .max(self.display_rows(snapshot, false).len())
-                + 2
-        } else {
-            self.display_rows(snapshot, self.pinned_only).len() + 2
-        };
+        let rows = self.display_rows(snapshot, &all);
+        let required = rows.len() + 2;
         let output = self.output_preview(snapshot, body_height.saturating_sub(required), width);
         body_height = body_height.saturating_sub(output.len()).max(1);
-        if wide {
-            let left_width = width.saturating_sub(3) * 35 / 100;
-            let right_width = width.saturating_sub(3 + left_width);
-            let left = self.panel(snapshot, true, left_width, body_height);
-            let right = self.panel(snapshot, false, right_width, body_height);
-            for (left, right) in left.into_iter().zip(right) {
-                lines.push(
-                    left.fit(left_width, true)
-                        .append(Line::plain(" │ "))
-                        .append(right.fit(right_width, true)),
-                );
-            }
-        } else {
-            lines.extend(self.panel(snapshot, self.pinned_only, width, body_height));
-        }
+        lines.extend(self.list(snapshot, &all, &rows, width, body_height));
         lines.extend(instruction);
         lines.extend(output);
         let text = if message == "Connected" {
@@ -333,9 +268,9 @@ impl View {
         let footer = vec![
             Line::color(rule, color, false),
             Line::plain(if width >= 75 {
-                "Tab working h/l 영역 p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Space pin d 종료 Enter 이동 b 이전 R 갱신 q 닫기"
+                "S 세션 고정 Space 개별 고정  Tab working p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 d 종료 Enter 이동 b 이전 R 갱신 q 닫기"
             } else {
-                "Tab working h/l 영역 e Neovim o 오케스트레이션 Space pin Enter 이동 b 이전 / 검색 q quit"
+                "S 세션 고정 Space 개별 고정 Tab working Enter 이동 b 이전 / 검색 q 닫기"
             }),
         ];
         if height < 3 {
@@ -358,59 +293,35 @@ impl View {
             .collect()
     }
 
-    fn display_rows<'a>(&self, snapshot: &'a Snapshot, pinned: bool) -> Vec<Row<'a>> {
-        let all = self.rows(snapshot);
-        let agents: Vec<_> = all
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| hierarchy_root(snapshot, a).pinned == pinned)
-            .collect();
+    fn display_rows<'a>(&self, snapshot: &'a Snapshot, agents: &[&'a Agent]) -> Vec<Row<'a>> {
         if agents.is_empty() {
             return vec![Row::Empty];
         }
+        let roots: Vec<_> = agents
+            .iter()
+            .map(|a| hierarchy_root(snapshot, a, true))
+            .collect();
         let mut rows = Vec::new();
         let mut at = 0;
         while at < agents.len() {
-            let root = hierarchy_root(snapshot, agents[at].1);
-            let session_end = if pinned {
-                agents.len()
-            } else {
-                let mut end = at + 1;
-                while end < agents.len()
-                    && hierarchy_root(snapshot, agents[end].1)
-                        .identity
-                        .session_name
-                        == root.identity.session_name
-                {
-                    end += 1;
-                }
-                end
-            };
-            if !pinned && root.identity.session_name != "worktree-agent" {
-                rows.push(Row::Session(root, session_end - at));
+            let root = roots[at];
+            let mut session_end = at + 1;
+            while session_end < agents.len() && same_session(root, roots[session_end]) {
+                session_end += 1;
             }
+            rows.push(Row::Session(root, session_end - at));
             let mut tab_at = at;
             while tab_at < session_end {
-                let tab_root = hierarchy_root(snapshot, agents[tab_at].1);
+                let tab_root = roots[tab_at];
                 let mut end = tab_at + 1;
-                while end < session_end {
-                    let other = hierarchy_root(snapshot, agents[end].1);
-                    if !pinned
-                        && (other.pane.tab_id != tab_root.pane.tab_id
-                            || other.pane.tab_name != tab_root.pane.tab_name)
-                    {
-                        break;
-                    }
+                while end < session_end && same_tab(roots[end], tab_root) {
                     end += 1;
                 }
-                if !pinned
-                    && root.identity.session_name != "worktree-agent"
-                    && !tab_root.pane.tab_name.is_empty()
-                {
+                if !tab_root.pane.tab_name.is_empty() {
                     rows.push(Row::Tab(tab_root, end - tab_at));
                 }
-                for (index, agent) in &agents[tab_at..end] {
-                    rows.push(Row::Agent(agent, *index));
+                for (index, agent) in agents.iter().enumerate().take(end).skip(tab_at) {
+                    rows.push(Row::Agent(agent, index));
                 }
                 tab_at = end;
             }
@@ -419,13 +330,15 @@ impl View {
         rows
     }
 
-    fn panel(&self, snapshot: &Snapshot, pinned: bool, width: usize, height: usize) -> Vec<Line> {
-        let agents = self.panel_rows(snapshot, pinned);
-        let mut label = format!(
-            "── {} ({}) ",
-            if pinned { "PINNED" } else { "UNPINNED" },
-            agents.len()
-        );
+    fn list(
+        &self,
+        snapshot: &Snapshot,
+        agents: &[&Agent],
+        rows: &[Row<'_>],
+        width: usize,
+        height: usize,
+    ) -> Vec<Line> {
+        let mut label = format!("── AGENTS ({}) ", agents.len());
         if let Some(activity) = snapshot.activities.iter().rev().find(|activity| {
             agents
                 .iter()
@@ -443,26 +356,20 @@ impl View {
                 label.push_str(&format!("({}) ", truncate(&detail, available)));
             }
         }
-        let mut heading = Line::color(
+        let heading = Line::color(
             format!(
                 "{}{}",
                 label,
                 "─".repeat(width.saturating_sub(label.width()))
             ),
-            if pinned { PINNED } else { TAB },
+            TAB,
             true,
         );
-        heading.reverse = pinned == self.pinned_only;
         let mut lines = vec![heading.fit(width, false)];
         if height > 1 {
             lines.push(Line::plain("PIN  PROJECT  STATE  AGENT  SINCE"));
         }
-        let rows = self.display_rows(snapshot, pinned);
-        let selection = if pinned == self.pinned_only {
-            self.selected_id.as_ref()
-        } else {
-            self.selections[usize::from(pinned)].as_ref()
-        };
+        let selection = self.selected_id.as_ref();
         let selected = rows
             .iter()
             .position(|r| matches!(r, Row::Agent(a, _) if Some(&a.identity.agent_id) == selection))
@@ -473,20 +380,26 @@ impl View {
             .min(rows.len().saturating_sub(visible));
         for row in rows.iter().skip(start).take(visible) {
             lines.push(match row {
-                Row::Session(agent, count) => Line::color(
-                    format!(
-                        "{} ({}){}",
-                        agent.identity.session_name,
-                        count,
-                        if agent.identity.session_name == self.source_session {
-                            "  current"
-                        } else {
-                            ""
-                        }
-                    ),
-                    SESSION,
-                    true,
-                ),
+                Row::Session(agent, count) => {
+                    let pinned = snapshot
+                        .pinned_sessions
+                        .contains(&agent.identity.session_epoch);
+                    Line::color(
+                        format!(
+                            "{}{} ({}){}",
+                            if pinned { "* " } else { "" },
+                            agent.identity.session_name,
+                            count,
+                            if agent.identity.session_name == self.source_session {
+                                "  current"
+                            } else {
+                                ""
+                            }
+                        ),
+                        if pinned { PINNED } else { SESSION },
+                        true,
+                    )
+                }
                 Row::Tab(agent, count) => {
                     Line::color(format!("  {} ({})", agent.pane.tab_name, count), TAB, false)
                 }
@@ -504,7 +417,7 @@ impl View {
                     agent,
                     width,
                     *index,
-                    pinned == self.pinned_only && Some(&agent.identity.agent_id) == selection,
+                    Some(&agent.identity.agent_id) == selection,
                 ),
             });
         }
@@ -724,7 +637,24 @@ fn visit<'a>(
     }
 }
 
-pub(crate) fn hierarchy_root<'a>(snapshot: &'a Snapshot, mut agent: &'a Agent) -> &'a Agent {
+fn same_session(a: &Agent, b: &Agent) -> bool {
+    a.identity.session_epoch == b.identity.session_epoch
+        && a.identity.session_name == b.identity.session_name
+}
+
+fn same_tab(a: &Agent, b: &Agent) -> bool {
+    a.pane.tab_id == b.pane.tab_id && a.pane.tab_name == b.pane.tab_name
+}
+
+pub fn individually_pinned(snapshot: &Snapshot, agent: &Agent) -> bool {
+    hierarchy_root(snapshot, agent, false).pinned
+}
+
+fn hierarchy_root<'a>(
+    snapshot: &'a Snapshot,
+    mut agent: &'a Agent,
+    within_session: bool,
+) -> &'a Agent {
     let mut seen = BTreeSet::new();
     while let Some(parent) = agent.parent_id.as_ref() {
         if !seen.insert(agent.identity.agent_id.as_str()) {
@@ -735,11 +665,11 @@ pub(crate) fn hierarchy_root<'a>(snapshot: &'a Snapshot, mut agent: &'a Agent) -
                 .min_by_key(|a| &a.identity.agent_id)
                 .unwrap_or(agent);
         }
-        let Some(next) = snapshot
-            .agents
-            .iter()
-            .find(|a| &a.identity.agent_id == parent && a.visible())
-        else {
+        let Some(next) = snapshot.agents.iter().find(|a| {
+            &a.identity.agent_id == parent
+                && a.visible()
+                && (!within_session || same_session(agent, a))
+        }) else {
             break;
         };
         agent = next;
@@ -975,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_navigation_prioritizes_waiting_within_each_panel_and_restores_idle_order() {
+    fn idle_navigation_prioritizes_waiting_within_each_pin_filter_and_restores_idle_order() {
         use crate::NextFilter as F;
         for (filter, pinned) in [(F::IdleAndPinned, true), (F::IdleAndUnpinned, false)] {
             let mut snapshot = populated();
@@ -994,7 +924,7 @@ mod tests {
             snapshot.agents[1].status_since_ms = 200;
             snapshot.agents[2].status = Status::Waiting;
             snapshot.agents[3].status = Status::Waiting;
-            // Inherit the panel from the parent, even with a different own pin.
+            // Inherit the filter's pin state from the parent, even with a different own pin.
             snapshot.agents[3].parent_id = Some(ids[2].clone());
             snapshot.agents[3].pinned = !pinned;
             snapshot.agents[4].status = Status::Waiting;
@@ -1029,12 +959,20 @@ mod tests {
     }
 
     #[test]
-    fn initial_selection_prefers_current_session_in_either_panel() {
+    fn initial_selection_prefers_current_session_even_when_another_is_pinned() {
         for pinned in [false, true] {
             let mut snapshot = populated();
             let current = &mut snapshot.agents[20];
             current.identity.session_name = "현재 세션".into();
-            current.pinned = pinned;
+            current.identity.session_epoch = "current-epoch".into();
+            snapshot.pinned_sessions.insert(
+                if pinned {
+                    "current-epoch"
+                } else {
+                    "server-run"
+                }
+                .into(),
+            );
             let id = current.identity.agent_id.clone();
             let mut view = View {
                 source_session: "현재 세션".into(),
@@ -1042,7 +980,6 @@ mod tests {
             };
             view.reconcile_selection(&snapshot);
             assert_eq!(view.selected_id.as_deref(), Some(id.as_str()));
-            assert_eq!(view.pinned_only, pinned);
             view.select(&snapshot, 1);
             let selected = view.selected_id.clone();
             view.reconcile_selection(&snapshot);
@@ -1061,7 +998,6 @@ mod tests {
         let first = view.rows(&snapshot)[0].identity.agent_id.clone();
         view.reconcile_selection(&snapshot);
         assert_eq!(view.selected_id, Some(first));
-        assert!(view.pinned_only);
     }
 
     #[test]
@@ -1085,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn working_cycle_crosses_panels_wraps_and_preserves_empty_selection() {
+    fn working_cycle_wraps_in_display_order_and_preserves_empty_selection() {
         let mut snapshot = populated();
         for a in &mut snapshot.agents {
             a.status = Status::Idle;
@@ -1100,10 +1036,8 @@ mod tests {
         let mut view = View::default();
         view.select_next_working(&snapshot);
         assert_eq!(view.selected_id.as_ref(), Some(&pinned));
-        assert!(view.pinned_only);
         view.select_next_working(&snapshot);
         assert_eq!(view.selected_id.as_ref(), Some(&unpinned));
-        assert!(!view.pinned_only);
         view.select_next_working(&snapshot);
         assert_eq!(view.selected_id.as_ref(), Some(&pinned));
         view.query = "no match".into();
@@ -1273,40 +1207,69 @@ mod tests {
     }
 
     #[test]
-    fn both_panels_group_sessions_and_tabs_and_remember_independent_selection() {
+    fn pinned_session_moves_as_one_group_and_selection_keeps_agent_identity() {
         let mut snapshot = populated();
-        snapshot.agents[0].pinned = true;
-        snapshot.agents[1].pinned = true;
-        for a in &mut snapshot.agents {
-            a.pane.tab_id = Some(1);
-            a.pane.tab_name = "개발 탭".into();
+        snapshot.agents.truncate(5);
+        for (i, agent) in snapshot.agents.iter_mut().enumerate() {
+            let session = if i < 2 { "alpha" } else { "beta" };
+            agent.identity.session_name = session.into();
+            agent.identity.session_epoch = format!("{session}-epoch");
+            agent.pane.tab_id = Some(1);
+            agent.pane.tab_name = "개발 탭".into();
         }
+        let new_agent = snapshot.agents.pop().unwrap();
+        let alpha = snapshot.agents[0].identity.agent_id.clone();
+        let beta = snapshot.agents[2].identity.agent_id.clone();
+        snapshot.agents[0].pinned = true;
+        snapshot.agents[2].parent_id = Some(alpha.clone());
         let mut view = View::default();
         view.reconcile_selection(&snapshot);
-        view.focus_panel(&snapshot, false);
-        view.select(&snapshot, 3);
-        let unpinned = view.selected_id.clone();
-        view.toggle_panel(&snapshot);
-        view.select(&snapshot, 1);
-        let pinned = view.selected_id.clone();
-        view.focus_panel(&snapshot, false);
-        assert_eq!(view.selected_id, unpinned);
-        view.focus_panel(&snapshot, false);
-        assert_eq!(view.selected_id, unpinned);
-        view.focus_panel(&snapshot, true);
-        assert_eq!(view.selected_id, pinned);
-        view.focus_panel(&snapshot, true);
-        assert_eq!(view.selected_id, pinned);
-        let wide = view
-            .render_plain(&snapshot, 24, 120, "Connected")
-            .join("\n");
-        assert!(wide.contains("PINNED (2)"));
-        assert!(wide.contains("UNPINNED (38)"));
-        assert!(wide.contains(" │ "));
-        assert!(wide.contains("개발 탭"));
-        let narrow = view.render_plain(&snapshot, 24, 80, "Connected").join("\n");
-        assert!(narrow.contains("PINNED (2)"));
-        assert!(!narrow.contains("UNPINNED"));
+        assert_eq!(view.selected_id.as_ref(), Some(&alpha));
+
+        snapshot.pinned_sessions.insert("beta-epoch".into());
+        snapshot.agents.push(new_agent);
+        view.reconcile_selection(&snapshot);
+        assert_eq!(view.selected_id.as_ref(), Some(&alpha));
+        let sorted = view.rows(&snapshot);
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|a| a.identity.session_name.as_str())
+                .collect::<Vec<_>>(),
+            ["beta", "beta", "beta", "alpha", "alpha"]
+        );
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|a| &a.identity.agent_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            snapshot.agents.len()
+        );
+        for width in [80, 120] {
+            let lines = view.render_plain(&snapshot, 24, width, "Connected");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("* beta (3)"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("alpha (2)"))
+                    .count(),
+                1
+            );
+            assert!(lines.iter().all(|line| !line.contains(" │ ")));
+        }
+        view.select_number(&snapshot, 0);
+        assert_eq!(view.selected_id.as_ref(), Some(&beta));
+        snapshot.pinned_sessions.clear();
+        view.reconcile_selection(&snapshot);
+        assert_eq!(view.selected_id.as_ref(), Some(&beta));
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, alpha);
     }
 
     #[test]
@@ -1355,13 +1318,16 @@ mod tests {
         };
         view.reconcile_selection(&snapshot);
         assert_eq!(view.rows(&snapshot).len(), snapshot.agents.len() - 4);
-        assert!(view.panel_rows(&snapshot, true).is_empty());
+        assert!(view
+            .rows(&snapshot)
+            .iter()
+            .all(|a| !individually_pinned(&snapshot, a)));
         assert_eq!(
             view.selected_id.as_ref(),
             Some(&view.rows(&snapshot)[0].identity.agent_id)
         );
         assert!(view
-            .panel_rows(&snapshot, false)
+            .rows(&snapshot)
             .iter()
             .any(|a| a.identity == snapshot.agents[1].identity));
         assert!(view

@@ -851,6 +851,44 @@ mod tests {
     }
 
     #[test]
+    fn session_pins_persist_independently_over_v4_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository(dir.path().into());
+        let mut tx = repo.begin().unwrap();
+        tx.store = fixture();
+        tx.commit().unwrap();
+
+        let conn = repo.connect().unwrap();
+        let mut old = serde_json::to_value(header(&conn).unwrap()).unwrap();
+        old["schema_version"] = 4.into();
+        old.as_object_mut().unwrap().remove("pinned_sessions");
+        conn.execute("UPDATE metadata SET body=?1", [old.to_string()])
+            .unwrap();
+        let snapshot = repo.snapshot(10000).unwrap();
+        assert!(snapshot.pinned_sessions.is_empty());
+        assert!(snapshot.agents[0].pinned);
+        let epoch = &snapshot.agents[0].identity.session_epoch;
+
+        let mut tx = repo.begin_runtime().unwrap();
+        tx.store.set_session_pinned(epoch, true);
+        let revision = tx.store.revision;
+        tx.store.set_session_pinned(epoch, true);
+        assert_eq!(tx.store.revision, revision);
+        tx.commit().unwrap();
+
+        let reopened = SqliteRepository(dir.path().into());
+        let mut tx = reopened.begin_runtime().unwrap();
+        tx.store.set_session_pinned("other-server", true);
+        tx.store.set_session_pinned(epoch, false);
+        tx.commit().unwrap();
+        let snapshot = reopened.snapshot(10000).unwrap();
+        assert_eq!(snapshot.schema_version, dashboard_core::SCHEMA_VERSION);
+        assert_eq!(snapshot.pinned_sessions, ["other-server".to_owned()].into());
+        assert!(snapshot.agents[0].pinned);
+        assert!(repo.request("pending").unwrap().is_some());
+    }
+
+    #[test]
     fn purpose_specific_reads_skip_unrelated_payloads_and_keep_committed_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let repo = SqliteRepository(dir.path().into());

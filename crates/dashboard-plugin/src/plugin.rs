@@ -1,12 +1,18 @@
 use dashboard_core::{
-    view::View, Agent, Liveness, NavigationAction, NavigationRequest, PaneOutput, PaneVisit,
-    Snapshot, SCHEMA_VERSION,
+    view::View, Liveness, NavigationAction, NavigationRequest, PaneOutput, PaneVisit, Snapshot,
+    SCHEMA_VERSION,
 };
 use std::{collections::BTreeMap, path::Path};
 use zellij_tile::prelude::*;
 #[path = "controls.rs"]
 mod controls;
 use dashboard_core::menu::MenuKind;
+
+#[derive(PartialEq)]
+enum PinUpdate {
+    Writing,
+    Refreshing,
+}
 
 #[derive(Default)]
 pub struct Dashboard {
@@ -34,7 +40,7 @@ pub struct Dashboard {
     output_dirty: bool,
     preview_due: Option<std::time::Instant>,
     poll_due: Option<std::time::Instant>,
-    pin_pending: bool,
+    pin_update: Option<PinUpdate>,
     next_queue: dashboard_core::NextQueue,
     next_pending: bool,
     next_check_pending: bool,
@@ -263,25 +269,36 @@ fi"#,
         self.host("preview", Some(&agent.identity.agent_id), "output");
     }
 
-    fn pin(&mut self) {
-        if self.pin_pending {
+    fn pin(&mut self, session: bool) {
+        if self.pin_update.is_some() {
             return;
         }
-        let agent = self.snapshot.as_ref().and_then(|s| {
-            s.agents
-                .iter()
-                .find(|a| Some(&a.identity.agent_id) == self.view.selected_id.as_ref())
-        });
-        let Some(agent) = agent else {
+        let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let desired = if agent.pinned { "false" } else { "true" };
-        let context = BTreeMap::from([
-            ("kind".into(), "pin".into()),
-            ("agent_id".into(), agent.identity.agent_id.clone()),
-        ]);
-        self.run_host(&["pin", &agent.identity.agent_id, desired], context);
-        self.pin_pending = true;
+        let Some(agent) = snapshot
+            .agents
+            .iter()
+            .find(|a| Some(&a.identity.agent_id) == self.view.selected_id.as_ref())
+        else {
+            return;
+        };
+        let (command, target, pinned) = if session {
+            let epoch = &agent.identity.session_epoch;
+            (
+                "pin-session",
+                epoch,
+                snapshot.pinned_sessions.contains(epoch),
+            )
+        } else {
+            ("pin", &agent.identity.agent_id, agent.pinned)
+        };
+        let desired = if pinned { "false" } else { "true" };
+        self.run_host(
+            &[command, target, desired],
+            BTreeMap::from([("kind".into(), "pin".into())]),
+        );
+        self.pin_update = Some(PinUpdate::Writing);
         self.message = "Updating pin…".into();
     }
 
@@ -374,17 +391,8 @@ fi"#,
                     self.view.select_next_working(snapshot);
                 }
             }
-            BareKey::Left | BareKey::Char('h') => {
-                if let Some(snapshot) = self.snapshot.as_ref() {
-                    self.view.focus_panel(snapshot, true);
-                }
-            }
-            BareKey::Right | BareKey::Char('l') => {
-                if let Some(snapshot) = self.snapshot.as_ref() {
-                    self.view.focus_panel(snapshot, false);
-                }
-            }
-            BareKey::Char(' ') if self.permissions => self.pin(),
+            BareKey::Char(' ') if self.permissions => self.pin(false),
+            BareKey::Char('S') if self.permissions => self.pin(true),
             BareKey::Char('p') => {
                 if let Some(snapshot) = self.snapshot.as_ref() {
                     self.view.open_instruction(snapshot);
@@ -586,9 +594,6 @@ impl ZellijPlugin for Dashboard {
                 if kind == "snapshot" {
                     self.pending = false;
                 }
-                if kind == "pin" {
-                    self.pin_pending = false;
-                }
                 if kind == "output" {
                     self.output_pending = false;
                 }
@@ -596,6 +601,9 @@ impl ZellijPlugin for Dashboard {
                     self.dashboard_navigation_pending = false;
                 }
                 if code != Some(0) {
+                    if kind == "pin" {
+                        self.pin_update = None;
+                    }
                     if kind == "next" {
                         self.next_pending = false;
                         self.next_queue.clear();
@@ -645,7 +653,9 @@ impl ZellijPlugin for Dashboard {
                 } else if kind == "snapshot" {
                     match serde_json::from_slice::<Snapshot>(&stdout) {
                         Ok(snapshot) if snapshot.schema_version == SCHEMA_VERSION => {
-                            self.view.reconcile_selection(&snapshot);
+                            if !self.view.source_session.is_empty() {
+                                self.view.reconcile_selection(&snapshot);
+                            }
                             self.message = if snapshot.now_ms.saturating_sub(snapshot.last_scan_ms)
                                 >= 10_000
                             {
@@ -664,24 +674,8 @@ impl ZellijPlugin for Dashboard {
                         Err(e) => self.message = format!("Invalid host response: {e}"),
                     }
                 } else if kind == "pin" {
-                    match serde_json::from_slice::<Agent>(&stdout) {
-                        Ok(agent) if context.get("agent_id") == Some(&agent.identity.agent_id) => {
-                            self.view.pinned_only = agent.pinned;
-                            self.view.selected_id = Some(agent.identity.agent_id.clone());
-                            if let Some(snapshot) = self.snapshot.as_mut() {
-                                if let Some(row) = snapshot
-                                    .agents
-                                    .iter_mut()
-                                    .find(|a| a.identity == agent.identity)
-                                {
-                                    *row = agent;
-                                }
-                                self.view.reconcile_selection(snapshot);
-                            }
-                            self.refresh();
-                        }
-                        _ => self.message = "Selected agent changed; refresh the list".into(),
-                    }
+                    self.pin_update = Some(PinUpdate::Refreshing);
+                    self.refresh();
                 } else if kind == "output" {
                     if let Ok(output) = serde_json::from_slice::<PaneOutput>(&stdout) {
                         if Some(&output.agent_id) == self.view.selected_id.as_ref()
@@ -700,9 +694,13 @@ impl ZellijPlugin for Dashboard {
                         Err(e) => self.message = format!("Invalid navigation response: {e}"),
                     }
                 }
-                if kind == "snapshot" && self.dirty {
-                    self.dirty = false;
-                    self.refresh();
+                if kind == "snapshot" {
+                    if self.dirty {
+                        self.dirty = false;
+                        self.refresh();
+                    } else if self.pin_update == Some(PinUpdate::Refreshing) {
+                        self.pin_update = None;
+                    }
                 }
                 if kind == "output" && self.output_dirty && self.preview_due.is_none() {
                     self.output_dirty = false;
@@ -763,7 +761,6 @@ impl ZellijPlugin for Dashboard {
                         "revision": self.snapshot.as_ref().map(|s| s.revision),
                         "selected_id": self.view.selected_id,
                         "query": self.view.query,
-                        "pinned_panel":self.view.pinned_only,
                         "instruction_open":self.view.instruction_open,
                         "menu":self.view.menu.as_ref().map(|m|format!("{:?}",m.kind)),
                         "menu_busy":self.view.menu.as_ref().map(|m|m.busy),

@@ -446,3 +446,21 @@ Codex CLI 0.172.0을 사용한 별도 임시 세션에서 새 저장소를 신�
 Zellij 0.46.1은 소켓 파일에 세션 ID를 사용한다. 호스트는 Zellij의 세션 인덱스를 읽기 전용으로 조회해 현재 이름을 얻고, 기존 세션은 소켓 이름으로 확인한다. [Zellij 세션 저장 문서](https://zellij.dev/documentation/session-resurrection)
 
 `bash scripts/check.sh`를 통과했다. host와 WASM을 빌드·설치한 뒤 `zellij-agent-dashboard` 세션의 collector를 reload했다. plugin ID 0에서 스냅샷 응답과 poll 1→2 증가를 확인했다. 당시 열린 대시보드는 없었다.
+
+## 2026-12-03 단일 목록과 세션 고정
+
+`bash scripts/check.sh`에서 포맷, 코어 52개·호스트 79개·플러그인 6개 테스트, 네이티브/WASI Clippy와 스크립트 구문 검사를 통과했다. 기존 수동 성능 테스트 1개는 기본 검사에서 제외됐다. 스키마 4 메타데이터의 빈 세션 고정 기본값, 기존 개별 고정과 요청 기록 보존, 고정 요청의 멱등성을 SQLite 테스트로 확인했다.
+
+```sh
+bash scripts/build.sh
+HOME="$PWD/.local/session-pins-install-home" bash scripts/install.sh
+python3 scripts/smoke.py --session-pins-only .local/session-pins-install-home/.config/zellij/plugins
+```
+
+Zellij 0.46.1에서 설치 파일과 빌드 산출물이 바이트 단위로 일치함을 확인했다. 설치한 host와 WASM으로 임시 세션 `zad smoke 13f3c62bf2`과 `zad-smoke-13f3c62bf2`을 실행했다. `S`로 두 번째 세션만 고정하자 해당 그룹이 목록 맨 위로 이동했다. 새 에이전트를 발견한 뒤 그룹은 2개 행을 표시했고 새 행은 한 번만 나타났다. 두 세션의 collector를 reload한 뒤 같은 plugin ID와 초기화된 poll 카운터를 확인했다. 첫 세션의 대시보드를 다시 열었을 때 같은 그룹 순서가 복원됐다. `S`로 해제하자 이름순으로 돌아갔다.
+
+`j/k`와 숫자키로 세션 경계를 이동해 선택 ID를 확인했다. 재정렬 뒤 `i`의 입력은 선택한 원격 pane에만 도달했고 `Enter`도 같은 pane으로 이동했다. `Space`의 개별 고정과 기존 개별 고정 대상의 종료 거절을 확인했다. 검증은 별도 설치 및 상태 디렉터리에서 진행했고 임시 세션을 종료했다. 결과와 실제 화면은 `.local/smoke-13f3c62bf2/result.json` 및 `.local/smoke-13f3c62bf2/dashboard-frames.txt`에 남겼다.
+
+전체 `python3 scripts/smoke.py`는 Zellij 권한 안내의 줄바꿈과 ANSI 텍스트를 처리하도록 테스트를 갱신한 뒤 collector 시작, 화면·상태 감지, 초기 선택, 경로 기반 탭 찾기를 통과했다. 이후 기존 `launch-missing-path` 단언에서 중단됐다. 테스트는 탭이 없는 경로에서 실패를 기대하지만 현재 host는 해당 폴더의 임시 세션을 생성해 성공을 반환한다. 세션을 정리했고 로그는 `.local/session-pins-full-smoke.log`에 남겼다.
+
+`python3 scripts/smoke.py --navigation-only`는 별도 임시 세션 두 개에서 통과했다. `Enter`로 로컬 pane 이동, `Alt u`로 개별 고정된 원격 pane 이동, collector reload 뒤 `Alt b`로 복귀, 닫힌 pane을 건너뛰는 동작을 확인했다. 결과는 `.local/smoke-48f1202324/result.json`이다.

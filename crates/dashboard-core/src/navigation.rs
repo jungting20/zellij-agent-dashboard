@@ -168,7 +168,7 @@ impl View {
             filter,
             NextFilter::IdleAndPinned | NextFilter::IdleAndUnpinned
         ) {
-            rows.retain(|a| filter.matches(a, super::view::hierarchy_root(snapshot, a).pinned));
+            rows.retain(|a| filter.matches(a, super::view::individually_pinned(snapshot, a)));
             if rows.iter().any(|a| a.status == Status::Waiting) {
                 rows.retain(|a| a.status == Status::Waiting);
             } else {
@@ -183,7 +183,7 @@ impl View {
             .unwrap_or(0);
         (0..rows.len())
             .map(|offset| rows[(start + offset) % rows.len()])
-            .find(|a| filter.matches(a, super::view::hierarchy_root(snapshot, a).pinned))
+            .find(|a| filter.matches(a, super::view::individually_pinned(snapshot, a)))
     }
 
     pub fn select_next_working(&mut self, snapshot: &Snapshot) {
@@ -192,10 +192,7 @@ impl View {
             NextFilter::WorkingOnly,
             self.selected_id.as_deref(),
         ) {
-            let id = agent.identity.agent_id.clone();
-            let pinned = super::view::hierarchy_root(snapshot, agent).pinned;
-            self.focus_panel(snapshot, pinned);
-            self.selected_id = Some(id);
+            self.selected_id = Some(agent.identity.agent_id.clone());
             self.reconcile_selection(snapshot);
         }
     }

@@ -39,7 +39,9 @@ Codex/Claude 채팅 입력창에 보내지 않은 내용이 남아 있으면 프
 
 상태는 기본적으로 `${XDG_STATE_HOME:-$HOME/.local/state}/zellij-agent-dashboard/store.sqlite3`에 저장한다. Repository 계층을 통해 SQLite를 사용하며 네이티브 host에 SQLite 라이브러리를 포함하므로 별도 DB 서버나 SQLite CLI 설치는 필요하지 않다. 기존 `store.json`은 최초 실행에 자동 이관하고 원본을 보존한다. 업그레이드 전에 이전 host를 사용하는 collector와 훅을 중단한다. 백업·복구와 버전 정책은 [공유 상태 문서](docs/architecture.md#공유-상태와-동시성)를 참고한다.
 
-화면 키는 `j/k`, 방향키, 숫자 `1–9` 선택, `/` 검색, `R` 새로고침, `Enter` pane 이동, `q` 닫기다. `h`/`←`는 고정 영역, `l`/`→`는 일반 영역으로 이동한다. `Tab`은 검색 결과의 양쪽 영역에서 살아 있는 `working` 에이전트만 순환 선택한다. 마지막 대상 다음에는 처음으로 돌아가며 대상이 없으면 선택을 유지한다. `Space` 고정 변경, `a` 추가 메뉴(`a a` 에이전트 추가, `a t` 태그), `i` 입력(working 중 자동 예약), `Q` 예약 큐, `d` 종료, `n` 새 실행(`a a`와 같은 경로·도구 선택), `p` 마지막 지시, `I` 외부 에디터, `g` worktree 메뉴, `m` 병합 지시, `u` 최근 조작 결과를 제공한다. 보조 메뉴 전체 흐름의 실제 검증은 남아 있다.
+화면 키는 `j/k`, `↑/↓`, 숫자 `1–9` 선택, `/` 검색, `R` 새로고침, `Enter` pane 이동, `q` 닫기다. `Tab`은 검색 결과에서 살아 있는 `working` 에이전트만 순환 선택한다. 마지막 대상 다음에는 처음으로 돌아가며 대상이 없으면 선택을 유지한다. `a` 추가 메뉴(`a a` 에이전트 추가, `a t` 태그), `i` 입력(working 중 자동 예약), `Q` 예약 큐, `d` 종료, `n` 새 실행(`a a`와 같은 경로·도구 선택), `p` 마지막 지시, `I` 외부 에디터, `g` worktree 메뉴, `m` 병합 지시, `u` 최근 조작 결과를 제공한다. 보조 메뉴 전체 흐름의 실제 검증은 남아 있다.
+
+`S`는 선택한 에이전트가 속한 세션을 고정하거나 해제한다. 고정된 세션은 이름 앞에 `*`를 표시하고 목록 위에 모인다. 같은 세션에서 새 에이전트가 발견되면 해당 그룹에 추가된다. `Space`는 선택한 에이전트의 개별 고정을 바꾼다. 개별 고정은 종료 보호와 전역 고정 필터에 사용한다. 세션 고정과 개별 고정은 독립적으로 저장된다.
 
 ## 전역 agent next 키
 
@@ -65,7 +67,7 @@ CLI에서는 `bash scripts/open-dashboard.sh SESSION_NAME`으로 같은 동작�
 
 `e`는 선택한 에이전트 pane의 현재 폴더에서 `nvim .`을 실행한다. Neovim은 대시보드가 있는 세션의 새 floating pane에 열리며 종료하면 대시보드로 돌아온다. 실행 환경의 PATH에 `nvim`이 필요하다.
 
-별도 bridge 없이 같은 `agent-dashboard.wasm`의 collector가 `agent-next` 메시지를 처리한다. 대시보드 화면이 닫혀 있어도 사용할 수 있다. 연결된 클라이언트 중 가장 작은 ID의 클라이언트가 처리하며 그 클라이언트의 현재 세션·pane을 기준으로 순환한다. 기본 순서는 대시보드 표시 순서이며 idle 필터는 아래의 최근 전환 순서를 사용한다. 종료·미확인 실행과 부재 pane은 제외하고 이동 직전 실행 세대를 재검증한다. 고정 필터는 화면과 같은 부모 고정 상속을 적용하며 idle 필터는 정확히 `idle` 상태만 포함한다.
+별도 bridge 없이 같은 `agent-dashboard.wasm`의 collector가 `agent-next` 메시지를 처리한다. 대시보드 화면이 닫혀 있어도 사용할 수 있다. 연결된 클라이언트 중 가장 작은 ID의 클라이언트가 처리하며 그 클라이언트의 현재 세션·pane을 기준으로 순환한다. 기본 순서는 대시보드 표시 순서이며 idle 필터는 아래의 최근 전환 순서를 사용한다. 종료·미확인 실행과 부재 pane은 제외하고 이동 직전 실행 세대를 재검증한다. 고정 필터는 개별 에이전트의 부모 고정 상속을 적용한다.
 
 `Alt i`와 `Alt p`의 idle 이동은 실행별 마지막 `working → idle` 전환 시각이 최신인 순서로 순환한다. 현재 실행이 후보이면 그 다음으로 오래된 후보로 이동하고, 후보가 아니면 최신 후보부터 시작한다. 끝에서는 최신 후보로 돌아간다. 전환 기록이 없는 초기 idle·이전 버전의 실행은 뒤에 두고, 시각이 같은 경우에는 표시 순서를 유지한다. 같은 idle의 반복 관측은 순서를 바꾸지 않는다. 해당 대상이 없으면 이동하지 않는다.
 
@@ -122,9 +124,9 @@ load_plugins {
 | `Alt p` | `idle-and-unpinned` | 일반 waiting 우선, 없으면 idle |
 | `Alt w` | `non-idle` | idle 이외 전체 · 고정 여부 무관 |
 
-`Alt i`/`Alt p`는 해당 패널의 `waiting`을 먼저 순환한다. `waiting`이 없으면 이전 상태와 관계없이 가장 최근 idle로 전환한 순서로 idle을 순환한다.
+`Alt i`/`Alt p`는 해당 고정 필터의 `waiting`을 먼저 순환한다. `waiting`이 없으면 이전 상태와 관계없이 가장 최근 idle로 전환한 순서로 idle을 순환한다.
 
-`Alt w`는 고정·일반 패널 모두에서 `idle` 이외의 상태(`working`, `waiting`, `compact`, `done`, `failed`, `found`)인 실행을 순환한다. 종료되거나 pane이 없거나 생존이 확인되지 않은 실행은 제외한다. `all`, `working-only` payload도 지원하며 대시보드 `Tab`은 기존처럼 working만 선택한다. 대상 지정 없이 브로드캐스트한 `agent-next`는 무시하고 collector를 지정한 private 메시지만 처리한다. 화면 인스턴스는 이동 요청을 처리하지 않는다. Zellij 0.45.0의 키 메시지는 여러 클라이언트 인스턴스로 전달되므로 연결된 최소 ID 클라이언트만 처리하고 다른 인스턴스는 요청을 버린다. 다중 클라이언트에서는 처리 클라이언트의 초점만 이동하며, 키를 누른 클라이언트 식별자는 메시지 계약에 없다. 연속 키는 순서대로 처리한다. 활성 config.kdl의 키바인딩 변경은 파일 감시로 실행 중 세션에도 반영된다. 플러그인 별칭 위치 변경은 세션 재시작이 필요하며 설치·reload할 때는 대상을 명시한다.
+`Alt w`는 개별 고정 여부와 관계없이 `idle` 이외의 상태(`working`, `waiting`, `compact`, `done`, `failed`, `found`)인 실행을 순환한다. 종료되거나 pane이 없거나 생존이 확인되지 않은 실행은 제외한다. `all`, `working-only` payload도 지원하며 대시보드 `Tab`은 기존처럼 working만 선택한다. 대상 지정 없이 브로드캐스트한 `agent-next`는 무시하고 collector를 지정한 private 메시지만 처리한다. 화면 인스턴스는 이동 요청을 처리하지 않는다. Zellij 0.45.0의 키 메시지는 여러 클라이언트 인스턴스로 전달되므로 연결된 최소 ID 클라이언트만 처리하고 다른 인스턴스는 요청을 버린다. 다중 클라이언트에서는 처리 클라이언트의 초점만 이동하며, 키를 누른 클라이언트 식별자는 메시지 계약에 없다. 연속 키는 순서대로 처리한다. 활성 config.kdl의 키바인딩 변경은 파일 감시로 실행 중 세션에도 반영된다. 플러그인 별칭 위치 변경은 세션 재시작이 필요하며 설치·reload할 때는 대상을 명시한다.
 
 Claude, Codex, Cursor CLI(`agent`), Gemini(`agy`/`gemini`), Hermes와 Pi(`pi` 또는 Node의 `pi-coding-agent`) 발견 코드를 제공한다. 도구별 실제 검증 범위는 기능 이관표를 따른다. 상세 훅 어댑터는 현재 Claude만 제공한다. Claude, Codex, Gemini, Cursor는 훅이 없으면 화면 규칙으로 상태를 판별한다. Hermes와 Pi는 화면 규칙이 없어 `found`로 표시한다. 훅 없는 경로 정보는 프로세스가 상속한 `PWD`나 확인한 pane 메타데이터를 사용한다.
 
@@ -134,19 +136,20 @@ Claude, Codex, Cursor CLI(`agent`), Gemini(`agy`/`gemini`), Hermes와 Pi(`pi` �
 ./scripts/check.sh
 python3 scripts/smoke.py
 python3 scripts/smoke.py --navigation-only
+python3 scripts/smoke.py --session-pins-only
 python3 scripts/smoke.py --orchestration-only
 python3 scripts/smoke.py --portable-paths
 python3 scripts/smoke.py --real-claude
 ```
 
-smoke 검증은 이름이 무작위인 전용 임시 세션만 만들고 종료한다. `--portable-paths`는 플러그인 별칭과 `~/` host·상태 경로로 같은 검증을 실행한다. `--real-claude`는 격리한 설정으로 Claude를 실행하고 모델 요청 없이 SessionStart 훅을 확인한다. 테스트용 `codex` 실행 파일은 프로세스 발견용 fixture다. 상세 범위와 결과는 [실행 검증 기록](docs/runtime-validation.md)에 기록한다.
+smoke 검증은 이름이 무작위인 전용 임시 세션만 만들고 종료한다. `--session-pins-only`는 `scripts/install.sh`로 설치한 host와 WASM을 사용한다. `--portable-paths`는 플러그인 별칭과 `~/` host·상태 경로로 같은 검증을 실행한다. `--real-claude`는 격리한 설정으로 Claude를 실행하고 모델 요청 없이 SessionStart 훅을 확인한다. 테스트용 `codex` 실행 파일은 프로세스 발견용 fixture다. 상세 범위와 결과는 [실행 검증 기록](docs/runtime-validation.md)에 기록한다.
 
 ## 현재 구현 범위
 
 - 백그라운드 수집기와 화면용 대시보드를 분리한다.
 - 실행별로 훅 또는 화면 중 하나로 상태를 관측하고 프로세스 스캔으로 생존 여부를 확인한다.
 - 여러 Zellij 세션의 상태, 작업 요약, 경과 시간, 마지막 보고 시점을 표시한다.
-- 세션·탭 그룹, 고정/일반 영역, launch ID로 연결한 부모·자식 계층과 활동 기록을 표시한다.
+- 고정된 세션을 위에 배치하는 단일 목록, 세션·탭 그룹, launch ID로 연결한 부모·자식 계층과 활동 기록을 표시한다.
 - 목록 이동, 검색, 새로고침, 선택한 pane으로 이동을 제공한다.
 - 고정·별칭 저장, 입력 전송, 종료, 새 에이전트 실행과 요청 결과 저장을 제공한다.
 - `n` 실행은 선택 경로와 기존 terminal pane의 현재 cwd를 정규화해 비교하고, 일치하는 세션·탭에 새 pane을 만든다. 여러 후보는 대시보드 세션을 우선하며, 후보가 없으면 폴더 이름의 세션·탭을 만들고 선택한 agent를 실행한다. 새 세션은 사용자 Zellij 기본 레이아웃과 연관 swap 레이아웃을 사용하며, 생성된 탭 이름을 프로젝트 이름으로 맞춘다. 같은 이름의 실행 중 세션이 있으면 해당 세션에 새 프로젝트 탭을 추가하며, 종료된 세션은 탐색에서 제외한다. 일치하는 탭이 여전히 여러 개면 오류를 표시한다.
