@@ -2,7 +2,7 @@ use crate::{StateSignal, StatusObservation, StatusSource};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const MAX_AGENT_HISTORY: usize = 256;
@@ -21,6 +21,10 @@ pub enum Status {
 }
 
 impl Status {
+    pub fn allows_merge_instruction(self) -> bool {
+        matches!(self, Self::Idle | Self::Done)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Failed => "failed",
@@ -224,6 +228,8 @@ pub struct StoreData {
     pub schema_version: u32,
     pub revision: u64,
     pub last_scan_ms: u64,
+    #[serde(default)]
+    pub pinned_sessions: BTreeSet<String>,
     pub agents: BTreeMap<String, Agent>,
     pub activities: Vec<Activity>,
     #[serde(default)]
@@ -303,6 +309,7 @@ impl Store {
             schema_version: self.schema_version,
             revision: self.revision,
             last_scan_ms: self.last_scan_ms,
+            pinned_sessions: self.pinned_sessions.clone(),
             scan_lease: self.scan_lease.clone(),
             ..StoreData::default()
         }
@@ -325,6 +332,7 @@ impl Default for StoreData {
             schema_version: SCHEMA_VERSION,
             revision: 0,
             last_scan_ms: 0,
+            pinned_sessions: BTreeSet::new(),
             agents: BTreeMap::new(),
             activities: Vec::new(),
             requests: BTreeMap::new(),
@@ -340,6 +348,8 @@ pub struct Snapshot {
     pub revision: u64,
     pub now_ms: u64,
     pub last_scan_ms: u64,
+    #[serde(default)]
+    pub pinned_sessions: BTreeSet<String>,
     pub agents: Vec<Agent>,
     pub activities: Vec<Activity>,
 }
@@ -382,7 +392,7 @@ impl Store {
             }
             self.data.schema_version = SCHEMA_VERSION;
         }
-        if self.data.schema_version == 3 {
+        if matches!(self.data.schema_version, 3 | 4) {
             self.data.schema_version = SCHEMA_VERSION;
         }
         self.check_version()
@@ -808,8 +818,22 @@ impl Store {
             revision: self.data.revision,
             now_ms,
             last_scan_ms: self.data.last_scan_ms,
+            pinned_sessions: self.data.pinned_sessions.clone(),
             agents,
             activities: self.data.activities.clone(),
+        }
+    }
+
+    /// Setting an explicit value is idempotent when replicas repeat a request.
+    pub fn set_session_pinned(&mut self, session_epoch: &str, pinned: bool) {
+        let changed = if pinned {
+            self.data.pinned_sessions.insert(session_epoch.into())
+        } else {
+            self.data.pinned_sessions.remove(session_epoch)
+        };
+        if changed {
+            self.data.revision += 1;
+            self.changes.metadata = true;
         }
     }
 

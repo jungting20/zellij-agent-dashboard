@@ -2,6 +2,7 @@ use crate::{
     text::{wrap, Line},
     Catalog, Identity,
 };
+use std::collections::BTreeSet;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +94,7 @@ pub struct Menu {
     pub input: TextInput,
     pub options: Vec<(String, String)>,
     pub selected: usize,
+    merge_selection: Option<BTreeSet<String>>,
     pub catalog: Catalog,
     pub directory: String,
     pub branch: String,
@@ -112,6 +114,7 @@ impl Menu {
             input: TextInput::default(),
             options: Vec::new(),
             selected: 0,
+            merge_selection: None,
             catalog: Catalog::default(),
             directory: String::new(),
             branch: String::new(),
@@ -151,6 +154,31 @@ impl Menu {
             .map(|(_, value)| value.clone())
     }
 
+    pub fn select_all_merge_candidates(&mut self) {
+        self.merge_selection = Some(self.options.iter().map(|(_, id)| id.clone()).collect());
+    }
+
+    pub fn toggle_merge_candidate(&mut self) {
+        if let Some(id) = self.chosen() {
+            let selection = self.merge_selection.get_or_insert_with(BTreeSet::new);
+            if !selection.remove(&id) {
+                selection.insert(id);
+            }
+        }
+    }
+
+    pub fn merge_candidates(&self) -> Vec<String> {
+        match &self.merge_selection {
+            Some(selection) => self
+                .options
+                .iter()
+                .filter(|(_, id)| selection.contains(id))
+                .map(|(_, id)| id.clone())
+                .collect(),
+            None => self.chosen().into_iter().collect(),
+        }
+    }
+
     pub(crate) fn overlay(&self, height: usize, width: usize, mut base: Vec<Line>) -> Vec<Line> {
         if height < 4 || width < 8 {
             return base;
@@ -167,7 +195,16 @@ impl Menu {
         );
         let content_width = box_width.saturating_sub(4).max(1);
         let visible = height.saturating_sub(8).clamp(1, 16);
-        let mut content = vec![Line::color(&self.title, 42, true)];
+        let title = match &self.merge_selection {
+            Some(selection) => format!(
+                "{} · {}/{} 선택",
+                self.title,
+                selection.len(),
+                self.options.len()
+            ),
+            None => self.title.clone(),
+        };
+        let mut content = vec![Line::color(title, 42, true)];
         if !self.directory.is_empty() {
             content.push(Line::plain(&self.directory));
         }
@@ -193,9 +230,20 @@ impl Menu {
         } else {
             let options = self.matches();
             let start = self.selected.saturating_sub(visible.saturating_sub(1));
-            for (i, (label, _)) in options.iter().enumerate().skip(start).take(visible) {
+            for (i, (label, id)) in options.iter().enumerate().skip(start).take(visible) {
+                let mark = if self.kind != MenuKind::Merge {
+                    ""
+                } else if self
+                    .merge_selection
+                    .as_ref()
+                    .is_some_and(|set| set.contains(id))
+                {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
                 let mut row = Line::plain(format!(
-                    "{} {label}",
+                    "{} {mark}{label}",
                     if i == self.selected { ">" } else { " " }
                 ));
                 row.reverse = i == self.selected;
@@ -216,6 +264,7 @@ impl Menu {
             MenuKind::OrchestratorDirectory => "검색/경로 입력 · ↑↓ 선택 · Enter 실행 · Esc 취소",
             MenuKind::Result => "↑↓/PgUp/PgDn 스크롤 · Esc 닫기",
             MenuKind::Worktree => "a 추가 · s 셸 · m 병합 · t 자식 이동 · g lazygit · Esc 닫기",
+            MenuKind::Merge => "a 전체 선택 · Space 선택/해제 · Enter 병합 지시 · Esc 취소",
             _ => "↑↓ 선택 · Enter 적용 · Esc 취소",
         };
         content.push(Line::color(help, 244, false));
@@ -270,6 +319,43 @@ pub fn alias_label(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_selection_includes_candidates_beyond_the_visible_rows() {
+        let mut menu = Menu::new(MenuKind::Merge, "Merge", None);
+        let ids: Vec<_> = (0..20).map(|i| format!("branch-{i}")).collect();
+        menu.options = ids.iter().map(|id| (id.clone(), id.clone())).collect();
+        assert_eq!(menu.merge_candidates(), ["branch-0"]);
+
+        menu.toggle_merge_candidate();
+        menu.move_selection(1);
+        menu.toggle_merge_candidate();
+        assert_eq!(menu.merge_candidates(), ["branch-0", "branch-1"]);
+        menu.select_all_merge_candidates();
+        assert_eq!(menu.merge_candidates(), ids);
+
+        menu.move_selection(18);
+        menu.toggle_merge_candidate();
+        assert_eq!(menu.merge_candidates(), ids[..19]);
+        menu.toggle_merge_candidate();
+        assert_eq!(menu.merge_candidates(), ids);
+    }
+
+    #[test]
+    fn merge_candidates_stay_empty_after_deselecting_or_with_no_options() {
+        let mut menu = Menu::new(MenuKind::Merge, "Merge", None);
+        assert!(menu.merge_candidates().is_empty());
+        menu.select_all_merge_candidates();
+        menu.toggle_merge_candidate();
+        assert!(menu.merge_candidates().is_empty());
+
+        menu.options.push(("Child".into(), "child".into()));
+        menu.toggle_merge_candidate();
+        assert_eq!(menu.merge_candidates(), ["child"]);
+        menu.toggle_merge_candidate();
+        assert!(menu.merge_candidates().is_empty());
+    }
+
     #[test]
     fn edits_graphemes_and_preserves_literal_multiline_input() {
         let mut input = TextInput::new("한글 👩‍💻".into());

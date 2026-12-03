@@ -77,6 +77,10 @@ pub enum Action {
         parent: Identity,
         child: Identity,
     },
+    MergeChildren {
+        parent: Identity,
+        children: Vec<Identity>,
+    },
 }
 
 impl Action {
@@ -88,7 +92,8 @@ impl Action {
             Self::SpawnWorker { parent, .. }
             | Self::Worktree { parent, .. }
             | Self::ShellChildren { parent, .. }
-            | Self::Merge { parent, .. } => Some(parent),
+            | Self::Merge { parent, .. }
+            | Self::MergeChildren { parent, .. } => Some(parent),
             Self::Input { target, .. }
             | Self::CancelQueued { target, .. }
             | Self::ResumeQueue { target }

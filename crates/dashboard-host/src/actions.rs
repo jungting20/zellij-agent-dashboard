@@ -157,10 +157,11 @@ pub fn next_agent(
         let target = candidate.identity.clone();
         if let Ok(agent) = checked(&target, deps) {
             let fresh = deps.repository.snapshot(now_ms())?;
-            let pinned = dashboard_core::view::View::default()
-                .panel_rows(&fresh, true)
-                .iter()
-                .any(|a| a.identity == agent.identity);
+            let pinned = fresh.agents.iter().any(|a| {
+                a.identity == agent.identity
+                    && a.visible()
+                    && dashboard_core::view::individually_pinned(&fresh, a)
+            });
             if request.filter.matches(&agent, pinned) {
                 return Ok(Some(agent));
             }
@@ -414,6 +415,45 @@ pub(crate) fn send(target: &Identity, text: &str, deps: &HostDependencies) -> Re
         text: text.into(),
     })?;
     locked.commit()
+}
+
+fn send_merge_instruction(
+    parent: &Identity,
+    children: &[Identity],
+    deps: &HostDependencies,
+) -> Result<(String, Option<u32>, String), String> {
+    if children.is_empty() {
+        return Err("병합할 자식 worktree를 선택하세요".into());
+    }
+    checked(parent, deps)?;
+    let mut targets = Vec::new();
+    for child in children {
+        let agent = checked(child, deps)?;
+        let branch = git(Path::new(&agent.cwd), &["branch", "--show-current"], deps)?;
+        targets.push((agent, branch));
+    }
+    let store = deps.repository.runtime()?;
+    for child in children {
+        store.validate_merge(parent, child)?;
+    }
+
+    let mut instruction = if let [(child, _)] = targets.as_slice() {
+        format!(
+            "자식 worktree {}의 작업을 검토하고 현재 브랜치에 병합해주세요.\n",
+            child.project()
+        )
+    } else {
+        "다음 자식 worktree의 작업을 모두 검토하고 현재 브랜치에 병합해주세요.\n".into()
+    };
+    for (child, branch) in targets {
+        instruction.push_str(&format!(
+            "자식 경로: {}\n자식 브랜치: {branch}\n",
+            child.cwd
+        ));
+    }
+    instruction.push_str("충돌과 테스트 결과를 확인하고 처리 결과를 보고해주세요.");
+    send(parent, &instruction, deps)?;
+    Ok(("부모에게 병합 지시 전송 완료".into(), None, String::new()))
 }
 
 fn execute(
@@ -858,13 +898,10 @@ fn execute(
             Ok((results.join("\n\n"), None, String::new()))
         }
         Action::Merge { parent, child } => {
-            checked(parent, deps)?;
-            let ch = checked(child, deps)?;
-            deps.repository.runtime()?.validate_merge(parent, child)?;
-            let branch = git(Path::new(&ch.cwd), &["branch", "--show-current"], deps)?;
-            let instruction=format!("자식 worktree {}의 작업을 검토하고 현재 브랜치에 병합해주세요.\n자식 경로: {}\n자식 브랜치: {}\n충돌과 테스트 결과를 확인하고 처리 결과를 보고해주세요.",ch.project(),ch.cwd,branch);
-            send(parent, &instruction, deps)?;
-            Ok(("부모에게 병합 지시 전송 완료".into(), None, String::new()))
+            send_merge_instruction(parent, std::slice::from_ref(child), deps)
+        }
+        Action::MergeChildren { parent, children } => {
+            send_merge_instruction(parent, children, deps)
         }
     }
 }

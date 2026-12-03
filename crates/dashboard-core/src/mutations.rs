@@ -1,7 +1,7 @@
 //! Domain decisions for host commands. Adapters collect facts and execute effects.
 use crate::{
-    ActionResult, Identity, LaunchInfo, Liveness, PaneInfo, RequestState, ScanLease, Status,
-    StatusSource, Store,
+    ActionResult, Identity, LaunchInfo, Liveness, PaneInfo, RequestState, ScanLease, StatusSource,
+    Store,
 };
 use std::collections::BTreeSet;
 
@@ -60,9 +60,7 @@ impl Store {
         if ch.parent_id.as_ref() != Some(&parent.agent_id) {
             return Err("선택한 에이전트는 직접 자식이 아닙니다".into());
         }
-        if !matches!(pa.status, Status::Idle | Status::Done)
-            || !matches!(ch.status, Status::Idle | Status::Done)
-        {
+        if !pa.status.allows_merge_instruction() || !ch.status.allows_merge_instruction() {
             return Err("부모와 자식이 idle 또는 done일 때 병합 지시를 보낼 수 있습니다".into());
         }
         Ok(())

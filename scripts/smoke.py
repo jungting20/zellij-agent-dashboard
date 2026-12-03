@@ -19,7 +19,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x1b\a]*(?:\x1b\\|\a))")
 
 
 class Client:
@@ -57,7 +57,8 @@ class Client:
             self.capture = self.capture[-2_000_000:]
         self.text = self.text[-200000:]
         plain = ANSI.sub("", self.text).lower()
-        if "permission" in plain and ("(y/n)" in plain or "(y)" in plain or "[y]" in plain):
+        if "allow? (y/n)" in plain or (
+                "permission" in plain and ("(y/n)" in plain or "(y)" in plain or "[y]" in plain)):
             os.write(self.fd, b"y")
             self.text = ""
 
@@ -93,12 +94,16 @@ def main():
     parser.add_argument("--add-menu-only", action="store_true", help="check Add popup, tags and keyboard launch only")
     parser.add_argument("--editor-only", action="store_true", help="check cross-session prompt editor and restored draft")
     parser.add_argument("--navigation-only", action="store_true", help="check next and previous pane history")
+    parser.add_argument("--session-pins-only", nargs="?", type=Path, metavar="PLUGIN_DIR",
+                        const=Path.home() / ".config/zellij/plugins",
+                        help="check session pins with the host and WASM installed in PLUGIN_DIR")
     parser.add_argument("--orchestration-only", action="store_true", help="check Codex orchestration with a fixture")
     args = parser.parse_args()
     zellij = shutil.which("zellij")
     assert zellij, "zellij is required"
-    host = ROOT / "dist/dashboard-host"
-    assert host.exists(), "run scripts/build.sh first"
+    artifacts = args.session_pins_only.resolve() if args.session_pins_only else ROOT / "dist"
+    host = artifacts / "dashboard-host"
+    assert host.exists(), "run scripts/build.sh and install.sh for installed verification"
     run_id = uuid.uuid4().hex[:10]
     directory = ROOT / ".local" / f"smoke-{run_id}"
     directory.mkdir(parents=True)
@@ -109,8 +114,9 @@ def main():
     legacy_bytes = json.dumps({"schema_version": 2, "revision": 17,
                                "last_scan_ms": 0, "agents": {}, "activities": []}).encode()
     (state / "store.json").write_bytes(legacy_bytes)
-    wasm = directory / "dashboard.wasm"
-    shutil.copy2(ROOT / "dist/agent-dashboard.wasm", wasm)
+    wasm = artifacts / "agent-dashboard.wasm"
+    if not args.session_pins_only:
+        wasm = Path(shutil.copy2(wasm, directory / "dashboard.wasm"))
     host_path = str(host)
     state_path = str(state)
     plugin_url = f"file:{wasm}"
@@ -174,6 +180,8 @@ load_plugins {{
 }}
 ''')
     sessions = [f"zad-smoke-{run_id}", f"zad smoke {run_id}"]
+    if args.session_pins_only:
+        sessions.reverse()
     clients = []
     background_fixtures = []
     base_config = f"host_path={host_path},state_dir={state_path}"
@@ -216,8 +224,11 @@ load_plugins {{
             except (RuntimeError, subprocess.TimeoutExpired, FileNotFoundError) as error:
                 last_error = str(error)
             time.sleep(0.1)
-        (directory / "navigation-debug.json").write_text(json.dumps(ping(sessions[0]), indent=2))
         (directory / "terminal.log").write_text("\n".join(c.capture for c in clients))
+        try:
+            (directory / "navigation-debug.json").write_text(json.dumps(ping(sessions[0]), indent=2))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
         if description.startswith("Enter focuses"):
             diagnostics = {}
             for session in sessions:
@@ -351,7 +362,7 @@ load_plugins {{
         call(first, "action", "close-pane", "--pane-id", pane)
         before = max(p["polls"] for p in ping(first))
         wait_for("collector survives dashboard pane close", lambda: max(p["polls"] for p in ping(first)) > before)
-        if not (args.navigation_only or args.orchestration_only):
+        if not (args.navigation_only or args.orchestration_only or args.session_pins_only):
             clients.append(Client([zellij, "attach", first], directory))
             wait_for("collector with two attached clients", lambda: any(p["permissions"] for p in ping(first)))
 
@@ -390,7 +401,159 @@ fn main() {
             call(session, "action", "new-pane", "--name", "discovery-test", "--cwd", str(directory), "--", str(fake), "300")
         def discovered():
             return [a for a in host_call("snapshot")["agents"] if a["identity"]["session_name"] in sessions and a["tool"] == "codex"]
-        rows = wait_for("discovery across two sessions including spaces", lambda: discovered() if len(discovered()) == 2 else None)
+
+        def visible_fixtures():
+            agents = discovered()
+            if len(agents) == 2 and all(a["pane"]["presence"] == "present" for a in agents):
+                return agents
+
+        rows = wait_for("discovery and visible panes across two sessions including spaces", visible_fixtures)
+        if args.session_pins_only:
+            other = sessions[1]
+            local, remote = [next(a["identity"] for a in rows if a["identity"]["session_name"] == name)
+                             for name in sessions]
+
+            def dashboard_ready(selection):
+                return any(p["permissions"] and p["revision"] is not None and p["selected_id"] == selection
+                           and p["query"] == run_id for p in ping(first, "dashboard"))
+
+            def open_pin_dashboard():
+                pane = call(first, "plugin", "--floating", "--width", "95%", "--height", "90%",
+                            "--configuration", f"mode=dashboard,{base_config}", "--", f"file:{wasm}").strip()
+                wait_for("installed dashboard initially selects its source session", lambda: any(
+                    p["permissions"] and p["revision"] is not None and p["selected_id"] == local["agent_id"]
+                    for p in ping(first, "dashboard")))
+                os.write(clients[0].fd, f"/{run_id}\r".encode())
+                wait_for("dashboard search shows both owned sessions", lambda: dashboard_ready(local["agent_id"]))
+                return pane
+
+            def dashboard_frame():
+                subscription = subprocess.Popen(
+                    [zellij, "--session", first, "subscribe", "--pane-id", dashboard, "--format", "json"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+                try:
+                    if not select.select([subscription.stdout], [], [], 2)[0]:
+                        return ""
+                    line = subscription.stdout.readline()
+                    if not line.startswith("{"):
+                        return ""
+                    event = json.loads(line)
+                    return "\n".join(event.get("viewport", []))
+                finally:
+                    subscription.kill()
+                    subscription.wait(timeout=3)
+                    subscription.stdout.close()
+
+            def session_group(name, count, pinned=False):
+                return f'{"* " if pinned else ""}{name} ({count})'
+
+            def screen_has_groups(first_group, second_group):
+                frame = dashboard_frame()
+                if (frame.count(first_group) == 1 and frame.count(second_group) == 1
+                        and frame.index(first_group) < frame.index(second_group)
+                        and "PINNED (" not in frame and " │ " not in frame):
+                    with (directory / "dashboard-frames.txt").open("a") as output:
+                        output.write(frame + "\n\n")
+                    return True
+                return False
+
+            def saved_pins(*epochs):
+                return host_call("snapshot")["pinned_sessions"] == sorted(epochs)
+
+            def select_row(index, identity):
+                os.write(clients[0].fd, str(index).encode())
+                wait_for(f"row {index} selects {identity['session_name']} pane {identity['pane_id']}",
+                         lambda: dashboard_ready(identity["agent_id"]))
+
+            remote_epoch = remote["session_epoch"]
+            host_call("pin", local["agent_id"], "true")
+            dashboard = open_pin_dashboard()
+            local_group = session_group(first, 1)
+            wait_for("one list before pinning",
+                     lambda: screen_has_groups(local_group, session_group(other, 1)))
+            select_row(2, remote)
+            os.write(clients[0].fd, b"S")
+            wait_for("S pins only the selected session", lambda: saved_pins(remote_epoch))
+            wait_for("pinned session is first and selected identity is preserved",
+                     lambda: dashboard_ready(remote["agent_id"])
+                     and screen_has_groups(session_group(other, 1, True), local_group))
+            os.write(clients[0].fd, b"j")
+            wait_for("j moves down into the other session", lambda: dashboard_ready(local["agent_id"]))
+            os.write(clients[0].fd, b"k")
+            wait_for("k moves back into the pinned session", lambda: dashboard_ready(remote["agent_id"]))
+
+            # Pinning a session leaves existing agents and future discoveries individually unpinned.
+            fresh_dir = directory / "new-remote-agent"
+            fresh_dir.mkdir()
+            call(other, "action", "new-pane", "--name", "new-remote-agent", "--cwd", str(fresh_dir), "--", str(fake))
+            added = wait_for("agent discovered after its session was pinned",
+                             lambda: next((a for a in discovered() if a["cwd"] == str(fresh_dir)
+                                           and a["pane"]["presence"] == "present"), None))
+            assert not added["pinned"]
+            assert not next(a for a in discovered() if a["identity"] == remote)["pinned"]
+            assert next(a for a in discovered() if a["identity"] == local)["pinned"]
+            wait_for("new agent joins the existing pinned group without duplicate rows",
+                     lambda: screen_has_groups(session_group(other, 2, True), local_group)
+                     and dashboard_frame().count("new-remote-agent") == 1)
+
+            def collector_polls(session):
+                return {p["plugin_id"]: p["polls"] for p in ping(session)
+                        if p["permissions"] and p["revision"] is not None}
+
+            before = {session: collector_polls(session) for session in sessions}
+
+            def collector_reloaded(session):
+                polls = collector_polls(session)
+                return (polls and polls.keys() == before[session].keys()
+                        and all(polls[pane] < before[session][pane] for pane in polls))
+
+            call(first, "action", "close-pane", "--pane-id", dashboard)
+            for session in sessions:
+                call(session, "action", "start-or-reload-plugin", f"file:{wasm}",
+                     "--configuration", f"mode=collector,{base_config}")
+                wait_for(f"installed collector reload resets polls with the same pane in {session}",
+                         lambda: collector_reloaded(session))
+            dashboard = open_pin_dashboard()
+            wait_for("reopened dashboard restores pinned group order",
+                     lambda: saved_pins(remote_epoch) and screen_has_groups(session_group(other, 2, True), local_group))
+
+            select_row(1, remote)
+            os.write(clients[0].fd, b"S")
+            wait_for("S unpins only the selected session", saved_pins)
+            wait_for("unpinned session moves back and selected identity is preserved",
+                     lambda: dashboard_ready(remote["agent_id"])
+                     and screen_has_groups(local_group, session_group(other, 2)))
+            # Keep the local and remote fixture logs separate when checking input delivery.
+            fresh = added["identity"]
+            select_row(3, fresh)
+            os.write(clients[0].fd, b"i")
+            wait_for("Input opens for the selected agent", lambda: any(
+                p["menu"] == "Input" and p["selected_id"] == fresh["agent_id"] for p in ping(first, "dashboard")))
+            os.write(clients[0].fd, b"session pin smoke input\r")
+            wait_for("input reaches only the selected pane after reordering",
+                     lambda: "session pin smoke input" in (fresh_dir / "input.log").read_text())
+            assert "session pin smoke input" not in (directory / "input.log").read_text()
+            os.write(clients[0].fd, b" ")
+            wait_for("Space still pins the selected agent", lambda: any(
+                a["identity"] == fresh and a["pinned"] for a in discovered()))
+            assert saved_pins() and next(a for a in discovered() if a["identity"] == local)["pinned"]
+
+            close = {"request_id": "session-pin-close", "action": {"kind": "close", "target": local}}
+            blocked = subprocess.run([str(host), "--state-dir", str(state), "action", json.dumps(close)],
+                                     text=True, capture_output=True)
+            assert blocked.returncode == 1 and "고정" in blocked.stderr, blocked
+            wait_for("individually pinned pane remains protected", lambda: any(
+                a["identity"] == local and a["pinned"] for a in discovered()))
+            os.write(clients[0].fd, b"\r")
+            wait_for("Enter focuses the selected pane in the other session", lambda: any(
+                line.split()[1:2] == [f'terminal_{fresh["pane_id"]}']
+                for line in call(other, "action", "list-clients").splitlines()))
+            (directory / "terminal.log").write_text(clients[0].capture)
+            (directory / "result.json").write_text(json.dumps(
+                {"passed": True, "sessions": sessions, "installed_host": str(host),
+                 "installed_wasm": str(wasm), "session_pins": True, "selected_input": True}, indent=2))
+            print(f"Artifacts: {directory}", flush=True)
+            return
         if args.orchestration_only:
             project = directory / "orchestration project"
             project.mkdir()
@@ -432,7 +595,12 @@ fn main() {
                 '--dangerously-bypass-approvals-and-sandbox\n'
                 '-c\nmodel_reasoning_effort="medium"\n'
                 '--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드')
+            assert "일반 작업에서는 직접 코드를 수정하지 않고 워커 실행과 상태 확인만 담당한다." in arguments
+            assert "사용자가 실제 브랜치 병합을 지시하면 오케스트레이터가 직접 병합한다." in arguments
+            assert "병합을 워커에 위임하거나 병합용 워커·브랜치·worktree를 새로 만들지 않는다." in arguments
+            assert "일반 구현 등 워커에 맡길 작업 지시를 받으면 sol과 astra 중 하나를 고른다." in arguments
             assert "codex/<슬러그>" in arguments and "워커를 폴링하지" in arguments
+            print("PASS startup prompt distinguishes direct merges from delegated work", flush=True)
             command_lines = [line for line in arguments.splitlines() if line.startswith("'")]
             prefix = shlex.split(next(line for line in command_lines if " spawn-worker " in line))
             worker_list_prefix = shlex.split(next(line for line in command_lines if " worker-list " in line))
@@ -459,7 +627,8 @@ fn main() {
                  and a["pane"]["presence"] == "present"
                  and a["parent_id"] == parent["identity"]["agent_id"]), None))
             assert parent["pane"]["tab_id"] == child["pane"]["tab_id"]
-            worker_launch_log = (worker_path / "launch-args.log").read_text()
+            worker_launch_log = wait_for("worker fixture receives its initial prompt",
+                                         lambda: (worker_path / "launch-args.log").read_text())
             assert worker_launch_log.startswith(
                 "--dangerously-bypass-approvals-and-sandbox\n"
                 "--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드 오케스트레이터가 실행한 워커")
@@ -692,7 +861,7 @@ fn main() {
         wait_for("host adapter sends multiline input", lambda: "second line" in input_log.read_text())
         assert input_log.read_text().count("한글 첫 줄") == 1
         print("PASS duplicate input does not repeat delivery", flush=True)
-        # Tab selects working rows across panels, without leaving the dashboard.
+        # Tab selects working rows without leaving the dashboard.
         show_fixture(":working")
         wait_for("screen working for Tab navigation", lambda: current_screen_row()["status"] == "working")
         fixture_pane = f'terminal_{agent["identity"]["pane_id"]}'
@@ -704,19 +873,16 @@ fn main() {
         tab_ui = call(first, "plugin", "--configuration", f"mode=dashboard,{base_config}", "--", f"file:{wasm}").strip()
         wait_for("Tab dashboard loaded", lambda: any(p["permissions"] for p in ping(first, "dashboard")))
         wait_for("initial dashboard selection focuses pinned current-session agent", lambda: any(
-            p["pinned_panel"] and p["selected_id"] == agent["identity"]["agent_id"]
+            p["selected_id"] == agent["identity"]["agent_id"]
             for p in ping(first, "dashboard")))
         os.write(clients[0].fd, f"/{first}\r".encode())
         wait_for("Tab query scoped to temporary session", lambda: any(p["query"] == first for p in ping(first, "dashboard")))
         tab_client = next(p["client_id"] for p in ping(first, "dashboard") if p["query"] == first)
-        os.write(clients[0].fd, b"h")
-        wait_for("Tab anchor in pinned panel", lambda: any(p["query"] == first and p["selected_id"] == agent["identity"]["agent_id"]
-                 for p in ping(first, "dashboard")))
         os.write(clients[0].fd, b"\t")
-        wait_for("Tab selects working agent across panels", lambda: any(p["query"] == first and not p["pinned_panel"]
+        wait_for("Tab selects the next working agent", lambda: any(p["query"] == first
                  and p["selected_id"] == screen_row["identity"]["agent_id"] for p in ping(first, "dashboard")))
         os.write(clients[0].fd, b"\t")
-        wait_for("Tab wraps to pinned working agent", lambda: any(p["query"] == first and p["pinned_panel"]
+        wait_for("Tab wraps to pinned working agent", lambda: any(p["query"] == first
                  and p["selected_id"] == agent["identity"]["agent_id"] for p in ping(first, "dashboard")))
         os.write(clients[0].fd, b"\r")
         wait_for("Enter focuses same-session agent and closes dashboard", lambda: any(
@@ -914,29 +1080,12 @@ fn main() {
         call(first, "action", "write-chars", "--pane-id", f'terminal_{git_pane["id"]}', "q")
         wait_for("quitting lazygit closes floating pane", lambda: not lazygit_panes(first))
         wait_for("lazygit request completes in dashboard", lambda: any(p["menu"] is None for p in ping(first, "dashboard")))
-        host_call("pin", target["identity"]["agent_id"], "true")
-        wait_for("selected agent moves to pinned rows", lambda: any(
-            a["pinned"] and a["identity"]["agent_id"] == target["identity"]["agent_id"]
-            for a in host_call("snapshot")["agents"]))
-        def panel_matches(pinned, selected):
-            return any(p["pinned_panel"] == pinned and p["selected_id"] == selected
-                       and p["query"] == sessions[1] for p in ping(first, "dashboard"))
-        os.write(clients[0].fd, b"hh")
-        wait_for("h selects pinned panel and repeated h stays there",
-                 lambda: panel_matches(True, target["identity"]["agent_id"]))
-        os.write(clients[0].fd, b"ll")
-        wait_for("l selects empty unpinned panel and repeated l stays there",
-                 lambda: panel_matches(False, None))
-        os.write(clients[0].fd, b"h")
-        wait_for("h restores pinned selection",
-                 lambda: panel_matches(True, target["identity"]["agent_id"]))
+        os.write(clients[0].fd, b" ")
+        wait_for("Space pins the selected agent", lambda: any(
+            a["pinned"] and a["identity"] == target["identity"] for a in host_call("snapshot")["agents"]))
+        wait_for("individual pin keeps the selected agent", lambda: any(
+            p["selected_id"] == target["identity"]["agent_id"] for p in ping(first, "dashboard")))
         host_call("pin", target["identity"]["agent_id"], "false")
-        wait_for("selected agent returns to unpinned rows", lambda: any(
-            not a["pinned"] and a["identity"]["agent_id"] == target["identity"]["agent_id"]
-            for a in host_call("snapshot")["agents"]))
-        os.write(clients[0].fd, b"l")
-        wait_for("l selects unpinned agent",
-                 lambda: panel_matches(False, target["identity"]["agent_id"]))
         os.write(clients[0].fd, b"\r")
         wait_for("Enter focuses agent in other session", lambda: len(attached(first)) < source_clients
                  and any(row[1] == f'terminal_{target["identity"]["pane_id"]}' for row in attached(sessions[1])))
@@ -945,7 +1094,7 @@ fn main() {
         wait_for("cross-session navigation closes source dashboard", lambda: not any(
             p["is_plugin"] and f'plugin_{p["id"]}' == focus_ui
             for p in json.loads(call(first, "action", "list-panes", "--json"))))
-        # Pin after keyboard focus checks: pinning moves the row to the other panel.
+        # Preserve an individual pin across collector reload.
         host_call("pin", target["identity"]["agent_id"], "true")
         row = next(a for a in rows if a["identity"]["session_name"] == first)
         event = {"schema_version":1, "event_id":"smoke-event", "identity":row["identity"], "tool":"codex",
