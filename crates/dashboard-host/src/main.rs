@@ -96,6 +96,10 @@ fn run(
             let session = args
                 .get(1)
                 .ok_or("open-dashboard requires a session name")?;
+            let source_pane = args
+                .get(2)
+                .map(|id| id.parse().map_err(|_| "invalid source pane ID"))
+                .transpose()?;
             let executable = env::current_exe().map_err(|e| e.to_string())?;
             let wasm = executable.with_file_name("agent-dashboard.wasm");
             if !wasm.is_file() {
@@ -121,6 +125,7 @@ fn run(
                 &wasm,
                 &executable,
                 &dir,
+                source_pane,
             )
         }
         "navigate" => {
