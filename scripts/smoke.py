@@ -112,6 +112,21 @@ def main():
     run_id = uuid.uuid4().hex[:10]
     directory = ROOT / ".local" / f"smoke-{run_id}"
     directory.mkdir(parents=True)
+    if args.orchestration_only:
+        # Use the same isolated Neovim configuration in the control run and both sessions.
+        for key in ("NVIM_APPNAME", "VIMINIT", "EXINIT"):
+            os.environ.pop(key, None)
+        for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+            os.environ[f"XDG_{kind}_HOME"] = str(directory / f"xdg-{kind.lower()}")
+        nvim_config = directory / "xdg-config" / "nvim"
+        nvim_config.mkdir(parents=True)
+        nvim_marker = f"zad-config-{run_id}"
+        (nvim_config / "init.lua").write_text(f'vim.g.zad_smoke_config = "{nvim_marker}"\n')
+        nvim = shutil.which("nvim")
+        assert nvim, "nvim is required"
+        baseline = subprocess.check_output([nvim, "--headless", "+lua print(vim.g.zad_smoke_config)",
+                                            "+qa!"], stderr=subprocess.STDOUT, text=True, timeout=8).strip()
+        assert baseline == nvim_marker, baseline
     state = directory / "state"
     state.mkdir(mode=0o700)
     # Seed the previous format before collectors start. Concurrent initialization
@@ -751,6 +766,17 @@ fn main() {
 
             log_pane = wait_for("one Neovim opens to the right of the orchestrator",
                                 lambda: adjacent_log(destination, parent["identity"]["pane_id"]))
+            (completion_log,) = state.glob("completion-*.log")
+            probe = project / "neovim-record.json"
+            call(destination, "action", "write", "--pane-id", log_pane, "27")
+            call(destination, "action", "write-chars", "--pane-id", log_pane,
+                 ":call writefile([json_encode([get(g:, 'zad_smoke_config', ''), expand('%:p'), "
+                 "&modifiable, &write, &updatecount, &modeline, &shadafile])], 'neovim-record.json')")
+            call(destination, "action", "write", "--pane-id", log_pane, "13")
+            observed = wait_for("record Neovim reports its startup settings and active buffer",
+                                lambda: json.loads(probe.read_text()) if probe.exists() else None)
+            assert observed == [baseline, str(completion_log), 0, 0, 0, 0, "NONE"], observed
+            print("PASS record Neovim loaded the same init.lua as plain nvim and opened the completion log", flush=True)
             arguments = wait_for("orchestration fixture receives its initial prompt",
                                  lambda: (project / "launch-args.log").read_text())
             assert arguments.startswith(
