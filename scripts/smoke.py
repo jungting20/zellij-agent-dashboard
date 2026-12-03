@@ -432,7 +432,12 @@ fn main() {
                 '--dangerously-bypass-approvals-and-sandbox\n'
                 '-c\nmodel_reasoning_effort="medium"\n'
                 '--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드')
+            assert "일반 작업에서는 직접 코드를 수정하지 않고 워커 실행과 상태 확인만 담당한다." in arguments
+            assert "사용자가 실제 브랜치 병합을 지시하면 오케스트레이터가 직접 병합한다." in arguments
+            assert "병합을 워커에 위임하거나 병합용 워커·브랜치·worktree를 새로 만들지 않는다." in arguments
+            assert "일반 구현 등 워커에 맡길 작업 지시를 받으면 sol과 astra 중 하나를 고른다." in arguments
             assert "codex/<슬러그>" in arguments and "워커를 폴링하지" in arguments
+            print("PASS startup prompt distinguishes direct merges from delegated work", flush=True)
             command_lines = [line for line in arguments.splitlines() if line.startswith("'")]
             prefix = shlex.split(next(line for line in command_lines if " spawn-worker " in line))
             worker_list_prefix = shlex.split(next(line for line in command_lines if " worker-list " in line))
@@ -459,7 +464,8 @@ fn main() {
                  and a["pane"]["presence"] == "present"
                  and a["parent_id"] == parent["identity"]["agent_id"]), None))
             assert parent["pane"]["tab_id"] == child["pane"]["tab_id"]
-            worker_launch_log = (worker_path / "launch-args.log").read_text()
+            worker_launch_log = wait_for("worker fixture receives its initial prompt",
+                                         lambda: (worker_path / "launch-args.log").read_text())
             assert worker_launch_log.startswith(
                 "--dangerously-bypass-approvals-and-sandbox\n"
                 "--model\ngpt-6.2-astra\n--\n너는 Zellij 대시보드 오케스트레이터가 실행한 워커")
