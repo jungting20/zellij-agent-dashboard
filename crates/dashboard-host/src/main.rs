@@ -137,7 +137,7 @@ fn run(
             json(&actions::next_agent(&request, deps)?)
         }
         "requests" => json(&deps.repository.recent_requests(50)?),
-        "catalog" => json(&actions::catalog(deps)?),
+        "catalog" => json(&actions::catalog(deps, args.get(1).map(String::as_str))?),
         "action" => {
             let request = serde_json::from_str(args.get(1).ok_or("action requires JSON request")?)
                 .map_err(|e| e.to_string())?;

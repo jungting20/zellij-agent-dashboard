@@ -28,6 +28,7 @@ pub struct Dashboard {
     permissions: bool,
     denied: bool,
     plugin_id: Option<u32>,
+    initial_cwd: Option<String>,
     client_id: Option<u16>,
     pending: bool,
     dirty: bool,
@@ -505,6 +506,7 @@ impl ZellijPlugin for Dashboard {
                     self.plugin_id = Some(ids.plugin_id);
                     self.client_id = Some(ids.client_id);
                     if !self.collector {
+                        self.initial_cwd = ids.initial_cwd.into_os_string().into_string().ok();
                         rename_plugin_pane(ids.plugin_id, "Agent Dashboard");
                     }
                     if self.collector {
