@@ -518,17 +518,23 @@ impl TerminalHost for ZellijCli<'_> {
         args.extend(options.args.clone());
         let bytes = self.action(session, args, Duration::from_secs(5), 128 * 1024)?;
         let value = String::from_utf8_lossy(&bytes);
-        if value.trim().is_empty() {
-            if let (Some(tab), Some(slot)) = (options.tab_id, options.replace) {
-                // A replacement can already be running when the CLI omits its ID.
-                let matching: Vec<_> = self
-                    .tiled_panes(session, tab)?
-                    .into_iter()
-                    .filter(|p| p.id != slot && p.title == options.title)
-                    .collect();
-                if let [pane] = matching.as_slice() {
-                    return Ok(pane_id(pane.id));
+        if let (true, Some(tab), Some(slot)) =
+            (value.trim().is_empty(), options.tab_id, options.replace)
+        {
+            // The CLI can return before the replacement appears in list-panes.
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                let panes = self.tiled_panes(session, tab)?;
+                if !panes.iter().any(|pane| pane.id == slot) {
+                    let mut matching = panes.iter().filter(|pane| pane.title == options.title);
+                    if let (Some(pane), None) = (matching.next(), matching.next()) {
+                        return Ok(pane_id(pane.id));
+                    }
                 }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
         let id = value
