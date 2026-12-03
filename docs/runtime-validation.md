@@ -464,3 +464,11 @@ Zellij 0.46.1에서 설치 파일과 빌드 산출물이 바이트 단위로 일
 전체 `python3 scripts/smoke.py`는 Zellij 권한 안내의 줄바꿈과 ANSI 텍스트를 처리하도록 테스트를 갱신한 뒤 collector 시작, 화면·상태 감지, 초기 선택, 경로 기반 탭 찾기를 통과했다. 이후 기존 `launch-missing-path` 단언에서 중단됐다. 테스트는 탭이 없는 경로에서 실패를 기대하지만 현재 host는 해당 폴더의 임시 세션을 생성해 성공을 반환한다. 세션을 정리했고 로그는 `.local/session-pins-full-smoke.log`에 남겼다.
 
 `python3 scripts/smoke.py --navigation-only`는 별도 임시 세션 두 개에서 통과했다. `Enter`로 로컬 pane 이동, `Alt u`로 개별 고정된 원격 pane 이동, collector reload 뒤 `Alt b`로 복귀, 닫힌 pane을 건너뛰는 동작을 확인했다. 결과는 `.local/smoke-48f1202324/result.json`이다.
+
+## 오케스트레이터별 Neovim 완료 기록
+
+Zellij 0.46.1과 Neovim 0.12.1에서 `bash scripts/build.sh`와 `bash scripts/install.sh`를 실행하고 설치한 host·WASM이 빌드 산출물과 같은지 확인했다. `python3 scripts/smoke.py --orchestration-only --installed`로 임시 세션 `zad-smoke-b98de35dda`와 `zad smoke b98de35dda`에서 대시보드 실행과 기준 pane 실행을 검증했다. 두 오케스트레이터 모두 오른쪽에 같은 높이에서 시작하는 Neovim 하나를 열었다. 떠 있는 대시보드의 포커스도 유지됐다.
+
+시험용 Codex 워커 세 개를 열었을 때 기록 파일 두 개는 비어 있었다. `--prompt`와 `--prompt-file`로 전달한 본문을 확인하고 초기 프롬프트의 완료 명령 세 개를 동시에 실행했다. 첫 편집기에는 `codex/fixture-선택 유지`와 `w2-동시 완료`가, 둘째 편집기에는 `w3-$(id) 한글`이 각각 한 줄씩 표시됐다. 첫 세션에서 collector reload와 대시보드 재열기 후 부모·워커 계층도 확인했다.
+
+별도 임시 세션 `zad-log-codex-515598f1`에서 실제 Codex CLI 0.173.0 오케스트레이터(pane 1), Neovim(pane 2), 워커(pane 3)를 실행했다. 임시 저장소에서 Codex가 신뢰 확인을 요청하므로 검증 스크립트가 워커에 전달된 초기 프롬프트에서 명령을 추출해 해당 worktree에서 실행했다. 같은 편집기 화면에서 `codex/log-한글 확인`을 확인하고 검증 세션을 종료했다.

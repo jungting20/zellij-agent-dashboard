@@ -4,7 +4,12 @@ use dashboard_core::{
     StatusSource,
 };
 use serde::Serialize;
-use std::{env, fs, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerSummary {
@@ -31,12 +36,70 @@ fn quote_shell(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-pub fn worker_prompt(task: &str) -> String {
-    format!(
-        "{}\n=== TASK ===\n{}",
-        include_str!("worker-preamble.md"),
-        task
-    )
+// Refresh the read-only buffer only when an append changes its size.
+pub const FOLLOW_LOG: &str = r#"lua
+local buffer = vim.api.nvim_get_current_buf()
+local size = -1
+vim.fn.timer_start(300, function()
+    if vim.api.nvim_get_current_buf() ~= buffer then return end
+    local current = vim.fn.getfsize(vim.api.nvim_buf_get_name(buffer))
+    if current >= 0 and current ~= size then
+        vim.cmd('silent edit!')
+        vim.cmd('normal! G')
+        size = current
+    end
+end, {['repeat'] = -1})"#;
+
+pub fn log_path(state: &Path, issuer: &str) -> PathBuf {
+    let digest = Sha256::digest(issuer.as_bytes());
+    let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    state.join(format!("completion-{key}.log"))
+}
+
+pub fn worker_prompt(task: &str, state: &Path, worker: &str) -> Result<String, String> {
+    let executable = env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}\n작업 완료 후 최종 보고 직전에 아래 명령을 한 번 실행한다. 가운데 줄 전체를 실제 작업의 짧은 한 줄 요약으로 바꾼다. 브랜치명은 명령이 자동으로 읽는다.\n{} --state-dir {} worker-complete {} <<'ZAD_SUMMARY'\n간단한완료작업\nZAD_SUMMARY\n\n=== TASK ===\n{}",
+        include_str!("worker-preamble.md"), quote_shell(executable.to_str().ok_or("invalid host path")?),
+        quote_shell(state.to_str().ok_or("invalid state path")?), quote_shell(worker), task
+    ))
+}
+
+pub fn complete(
+    state: &Path,
+    worker_id: &str,
+    summary: &str,
+    deps: &HostDependencies,
+) -> Result<(), String> {
+    let summary = summary
+        .strip_suffix('\n')
+        .unwrap_or(summary)
+        .trim_matches(' ');
+    if summary.is_empty() || summary.chars().any(char::is_control) {
+        return Err("완료 요약은 한 줄이어야 합니다".into());
+    }
+    let runtime = deps.repository.runtime()?;
+    let worker = runtime
+        .launches
+        .get(worker_id)
+        .ok_or("워커 실행 기록이 없습니다")?;
+    let parent = worker.parent_id.as_ref().ok_or("워커의 부모가 없습니다")?;
+    let (issuer, _) = runtime
+        .launches
+        .iter()
+        .find(|(_, launch)| launch.orchestrator && launch.agent_id.as_ref() == Some(parent))
+        .ok_or("오케스트레이터 실행 기록이 없습니다")?;
+    let branch = crate::actions::git(Path::new(&worker.cwd), &["branch", "--show-current"], deps)?;
+    if branch.is_empty() {
+        return Err("워커 worktree의 현재 브랜치가 없습니다".into());
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(log_path(state, issuer))
+        .map_err(|e| format!("완료 기록 열기 실패: {e}"))?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|e| e.to_string())?;
+    file.write_all(format!("{branch}-{summary}\n").as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 pub fn prompt(state: &Path, launch_id: &str) -> Result<String, String> {
@@ -179,7 +242,7 @@ mod tests {
 
     #[test]
     fn worker_prompt_wraps_task_with_preamble_and_marker() {
-        let wrapped = worker_prompt("테스트 작업 지시");
+        let wrapped = worker_prompt("테스트 작업 지시", Path::new("/state"), "worker").unwrap();
         assert!(wrapped.contains("Zellij 대시보드 오케스트레이터가 실행한 워커"));
         assert!(wrapped.contains("임의로 서브에이전트나 보조 워커를 띄우지 않는다"));
         assert!(wrapped.contains("사용자가 이 pane에 직접 지시를 내리면"));

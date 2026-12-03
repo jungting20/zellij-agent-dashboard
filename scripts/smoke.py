@@ -101,10 +101,12 @@ def main():
     parser.add_argument("--orchestration-only", action="store_true", help="check Codex orchestration with a fixture")
     parser.add_argument("--directory-first-only", type=Path, metavar="PLUGIN_DIR",
                         help="check n/o directory selection using the artifacts in PLUGIN_DIR")
+    parser.add_argument("--installed", action="store_true", help="verify the installed dashboard artifacts")
     args = parser.parse_args()
     zellij = shutil.which("zellij")
     assert zellij, "zellij is required"
-    artifacts = (args.directory_first_only or args.session_pins_only or ROOT / "dist").resolve()
+    default_artifacts = Path.home() / ".config/zellij/plugins" if args.installed else ROOT / "dist"
+    artifacts = (args.directory_first_only or args.session_pins_only or default_artifacts).resolve()
     host = artifacts / "dashboard-host"
     assert host.exists(), "run scripts/build.sh and install.sh for installed verification"
     run_id = uuid.uuid4().hex[:10]
@@ -118,7 +120,7 @@ def main():
                                "last_scan_ms": 0, "agents": {}, "activities": []}).encode()
     (state / "store.json").write_bytes(legacy_bytes)
     wasm = artifacts / "agent-dashboard.wasm"
-    if not (args.session_pins_only or args.directory_first_only):
+    if not (args.session_pins_only or args.directory_first_only or args.installed):
         wasm = Path(shutil.copy2(wasm, directory / "dashboard.wasm"))
     host_path = str(host)
     state_path = str(state)
@@ -659,6 +661,20 @@ fn main() {
             assert parent["pane"]["tab_id"] == reference_row["tab_id"]
             wait_for("o returns to the dashboard after launch", lambda: any(
                 p["menu"] is None for p in ping(first, "dashboard")))
+            def adjacent_log(session, orch_pane):
+                panes = json.loads(call(session, "action", "list-panes", "--json", "--all"))
+                terminals = [p for p in panes if not p["is_plugin"]]
+                orch = next(p for p in terminals if p["id"] == orch_pane)
+                logs = [p for p in terminals if p["title"] == "워커 완료 기록"]
+                if len(logs) == 1:
+                    log = logs[0]
+                    if (log["tab_id"] == orch["tab_id"] and not log["is_floating"]
+                            and log["pane_x"] == orch["pane_x"] + orch["pane_columns"]
+                            and log["pane_y"] == orch["pane_y"]):
+                        return f'terminal_{log["id"]}'
+
+            log_pane = wait_for("one Neovim opens to the right of the orchestrator",
+                                lambda: adjacent_log(destination, parent["identity"]["pane_id"]))
             arguments = wait_for("orchestration fixture receives its initial prompt",
                                  lambda: (project / "launch-args.log").read_text())
             assert arguments.startswith(
@@ -714,6 +730,51 @@ fn main() {
                 [*worker_read_prefix, "--worker", unrelated["identity"]["agent_id"]],
                 env=worker_environment, capture_output=True, text=True)
             assert denied.returncode == 1 and "속한 워커가 아닙니다" in denied.stderr, denied
+            def spawn_fixture(spawn_prefix, branch):
+                worktree = worker_path.parent / branch
+                subprocess.run(["git", "-C", str(project), "worktree", "add", "-qb", branch,
+                                str(worktree), "HEAD"], check=True)
+                subprocess.run([*spawn_prefix, "--model", "sol", "--cwd", str(worktree),
+                                "--prompt", "완료 기록 검증"], env=worker_environment, check=True,
+                               stdout=subprocess.DEVNULL)
+                return wait_for(f"{branch} worker receives --prompt",
+                                lambda: (worktree / "launch-args.log").read_text())
+
+            second_worker = spawn_fixture(prefix, "w2")
+            other_reference = call(first, "action", "new-pane", "--no-focus", "--cwd", str(project), "--", "/bin/sh").strip()
+            assert dashboard_pane in call(first, "action", "list-clients")
+            other_request = {"request_id": str(uuid.uuid4()), "action": {"kind": "orchestrate",
+                             "session": first, "origin": int(other_reference.split("_")[-1])}}
+            other = json.loads(subprocess.check_output([str(host), "--state-dir", str(state), "action",
+                               json.dumps(other_request)], env=worker_environment, text=True))
+            assert other["state"] == "succeeded", other
+            other_log = wait_for("second orchestrator opens its own adjacent Neovim",
+                                 lambda: adjacent_log(first, other["pane_id"]))
+            assert dashboard_pane in call(first, "action", "list-clients")
+            other_prefix = shlex.split(next(line for line in (project / "launch-args.log").read_text().splitlines()
+                                            if line.startswith("'") and " spawn-worker " in line))
+            assert prefix != other_prefix
+            third_worker = spawn_fixture(other_prefix, "w3")
+            logs = list(state.glob("completion-*.log"))
+            assert len(logs) == 2 and all(p.read_bytes() == b"" for p in logs)
+
+            summaries = ["선택 유지", "동시 완료", "$(id) 한글"]
+            records = [branch + "-" + summary for branch, summary in zip(["codex/fixture", "w2", "w3"], summaries)]
+            writers = []
+            for prompt, summary in zip([worker_launch_log, second_worker, third_worker], summaries):
+                template = re.search(r"^'.* worker-complete .* <<'ZAD_SUMMARY'\n간단한완료작업\nZAD_SUMMARY$",
+                                     prompt, re.MULTILINE).group()
+                writers.append(subprocess.Popen(["/bin/sh", "-c", template.replace("간단한완료작업", summary)]))
+            assert [writer.wait(timeout=15) for writer in writers] == [0, 0, 0]
+            def screen(session, pane):
+                return call(session, "action", "dump-screen", "--pane-id", pane)
+            wait_for("both concurrent completions appear in the original Neovim",
+                     lambda: all(r in screen(destination, log_pane) for r in records[:2]))
+            wait_for("other orchestrator displays its own completion", lambda: records[2] in screen(first, other_log))
+            assert records[2] not in screen(destination, log_pane)
+            assert all(r not in screen(first, other_log) for r in records[:2])
+            assert sorted(sorted(p.read_text().splitlines()) for p in logs) == sorted([sorted(records[:2]), records[2:]])
+            print(f"PASS {sessions}: {records}", flush=True)
             assert parent_pane not in call(destination, "action", "list-clients")
             call(first, "action", "start-or-reload-plugin", f"file:{wasm}",
                  "--configuration", f"mode=collector,{base_config}")

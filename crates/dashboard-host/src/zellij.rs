@@ -312,7 +312,13 @@ impl TerminalHost for ZellijCli<'_> {
     }
     fn new_pane(&self, session: &SessionId, options: &NewPane) -> Result<PaneId, String> {
         let mut args = vec!["new-pane".into()];
-        if let Some(tab) = options.tab_id {
+        if options.right_of.is_some() {
+            args.extend([
+                "--direction".into(),
+                "right".into(),
+                "--near-current-pane".into(),
+            ]);
+        } else if let Some(tab) = options.tab_id {
             args.extend(["--tab-id".into(), tab.to_string().into()]);
         }
         if options.no_focus {
@@ -333,7 +339,42 @@ impl TerminalHost for ZellijCli<'_> {
             options.program.clone(),
         ]);
         args.extend(options.args.clone());
-        let bytes = self.action(session, args, Duration::from_millis(1200), 128 * 1024)?;
+        let mut spec = CommandSpec::new(
+            self.executable.clone(),
+            Some(Duration::from_millis(1200)),
+            128 * 1024,
+        )
+        .args(["--session", &session.0, "action"])
+        .args(args);
+        let bytes = if let Some(anchor) = options.right_of {
+            spec.env
+                .push(("ZELLIJ_PANE_ID".into(), Some(anchor.to_string().into())));
+
+            match command::output(self.runner, spec.clone()) {
+                Err(error)
+                    if error.contains("Cannot split a pane while floating panes are visible") =>
+                {
+                    // Zellij rejects directional splits behind a floating dashboard.
+                    // Restore its visibility even if the second split fails.
+                    let tab = options.tab_id.ok_or(error)?.to_string();
+                    let visibility = |action: &str| {
+                        self.action(
+                            session,
+                            vec![action.into(), "--tab-id".into(), tab.clone().into()],
+                            Duration::from_secs(2),
+                            128 * 1024,
+                        )
+                    };
+                    visibility("hide-floating-panes")?;
+                    let split = command::output(self.runner, spec);
+                    visibility("show-floating-panes")?;
+                    split?
+                }
+                result => result?,
+            }
+        } else {
+            command::output(self.runner, spec)?
+        };
         let value = String::from_utf8_lossy(&bytes);
         let id = value
             .trim()
@@ -665,6 +706,7 @@ mod tests {
         let runner = RecordingRunner::new(b"terminal_42\n");
         let host = ZellijCli::new("zellij", &runner);
         let options = NewPane {
+            right_of: None,
             tab_id: Some(9),
             cwd: "/한글 경로".into(),
             title: "작업 창".into(),
