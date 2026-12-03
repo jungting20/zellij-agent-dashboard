@@ -393,8 +393,11 @@ fi"#,
                     self.submit(dashboard_core::Action::Close { target });
                 }
             }
-            BareKey::Char('q') if key.key_modifiers.is_empty() => self.open_menu(MenuKind::Close),
-            BareKey::Esc => close_self(),
+            BareKey::Esc | BareKey::Char('q')
+                if key.bare_key == BareKey::Esc || key.key_modifiers.is_empty() =>
+            {
+                close_self()
+            }
             BareKey::Char('/') => self.view.searching = true,
             BareKey::Char('r') | BareKey::Char('R') => self.refresh(),
             BareKey::Tab => {

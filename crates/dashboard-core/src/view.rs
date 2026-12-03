@@ -282,9 +282,9 @@ impl View {
         let footer = vec![
             Line::color(rule, color, false),
             Line::plain(if width >= 75 {
-                "q pane 종료 Esc 닫기 S 세션 고정 Space 개별 고정 Tab working p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Enter 이동 b 이전 R 갱신"
+                "q/Esc 닫기 S 세션 고정 Space 개별 고정 Tab working p 지시 o 오케스트레이션 n 새 실행 e Neovim i 입력/예약 Q 예약큐 I 에디터 g worktree m 병합 a 추가 Enter 이동 b 이전 R 갱신"
             } else {
-                "q pane 종료 Esc 닫기 S 세션 고정 Space 개별 고정 Tab working Enter 이동 b 이전 / 검색"
+                "q/Esc 닫기 S 세션 고정 Space 개별 고정 Tab working Enter 이동 b 이전 / 검색"
             }),
         ];
         if height < 3 {
