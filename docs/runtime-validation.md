@@ -498,3 +498,5 @@ Zellij 0.46.1의 임시 세션 `zad-pi-038895e4`에서 Node 진입점과 pnpm �
 `bash scripts/check.sh`의 포맷 검사, workspace 테스트 145개, host와 WASM Clippy가 통과했다. 수동 성능 테스트 1개는 제외됐다. `bash scripts/build.sh`로 release host와 `wasm32-wasip1` 플러그인을 빌드했고, WASM의 `_start` 함수 내보내기를 확인했다.
 
 `bash scripts/install.sh`로 설치하고 실행 중인 7개 세션에 적용했다. `study`, `운영`, `zellij-with-code-agent`, `loop`, `pi-orch`, `14138043e18b`는 기존 collector를 reload했다. `14138043e18b`의 첫 요청에서는 collector가 스냅샷을 갱신하지 못했다. 다시 연결한 뒤에는 collector가 기존 이름 `wiki`로 응답했고 poll이 증가했다. `pi-orch-approval-13179`에서는 삭제된 작업 디렉터리로 인한 명령 실행 오류를 확인했다. 존재하는 경로에서 collector를 시작하고 응답을 확인한 뒤 이전 collector를 닫았다. 다른 worktree가 공유 설치 경로에 기록한 뒤 Pi 빌드를 다시 설치했다. 최종 확인에서 각 세션의 collector가 하나씩 응답했고 열려 있는 대시보드는 없었다. 설치 파일은 빌드 산출물과 일치했다. 세션별 응답과 해시는 `.local/apply-pi.json`에 기록했다.
+
+커밋을 푸시한 뒤 공유 설치 파일을 다시 검사했다. `feat/codex-orch-shortcut` worktree의 host가 같은 경로에 재설치되어 Pi 빌드와 해시가 달랐다. WASM은 두 빌드에서 동일했다. 세션 응답은 Pi 빌드를 적용한 시점의 결과이며, 공유 경로에 Pi host를 유지하는 작업은 동시 설치로 차단됐다.
