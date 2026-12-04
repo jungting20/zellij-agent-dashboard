@@ -443,6 +443,15 @@ fn main() {
 ''')
         rustup = os.environ.get("ZAD_RUSTUP", str(Path.home() / ".cargo/bin/rustup"))
         subprocess.run([rustup, "run", "1.88.0", "rustc", str(source), "-o", str(fake)], check=True)
+        if args.orchestration_only or args.directory_first_only:
+            pi_orch = directory / "pi-orch"
+            pi_orch.write_text('''#!/bin/sh
+set -eu
+printf '%s\\n' "$@" > pi-orch-args.log
+stty -icanon -echo
+exec /bin/cat > pi-orch-input.log
+''')
+            pi_orch.chmod(0o755)
         if args.directory_first_only:
             zoxide = directory / "zoxide"
             zoxide.write_text('#!/bin/sh\ncat "${0%/*}/zoxide-list"\n')
@@ -584,7 +593,10 @@ fn main() {
                             return result
 
                         request = wait_for(f"{key} launches {action} in {project}", launch_result)
-                        wait_for(f"fixture starts in {project}", lambda: (project / "launch-args.log").exists())
+                        expected = ("launch-args.log", "--dangerously-bypass-approvals-and-sandbox") if key == "n" else (
+                            "pi-orch-args.log", "codex\n")
+                        received = wait_for(f"fixture starts in {project}", lambda: (project / expected[0]).read_text())
+                        assert received == expected[1], received
                         if present and key == "n":
                             launched = next(p for p in current_panes()
                                             if not p["is_plugin"] and p["id"] == request["pane_id"])
@@ -772,9 +784,55 @@ fn main() {
             wait_for("Escape cancels the orchestrator tool choice", lambda: any(
                 p["menu"] is None for p in ping(first, "dashboard")))
             assert host_call("requests") == requests_before
+            before_shortcut = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
             choose_orchestrator_tool(project)
             os.write(clients[0].fd, b"\r")
-            parent = wait_for("o launches a discoverable orchestration pane", lambda: next(
+            shortcut = wait_for("o launches pi-orch", lambda: next(
+                (r for r in host_call("requests") if r["request"]["action"]["kind"] == "launch_orchestrator"
+                 and r["state"] in ("succeeded", "failed")), None))
+            assert shortcut["state"] == "succeeded", shortcut
+            assert (project / "pi-orch-args.log").read_text() == "codex\n"
+            input_log = project / "pi-orch-input.log"
+            wait_for("pi-orch fixture records raw pane input in the selected Git directory", input_log.exists)
+            wait_for("dashboard returns after launching pi-orch", lambda: any(
+                p["menu"] is None for p in ping(first, "dashboard")))
+            polls = max(p["polls"] for p in ping(destination))
+            wait_for("collector polls after pi-orch starts", lambda: max(
+                p["polls"] for p in ping(destination)) > polls)
+            rows_after_shortcut = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
+            launch_pane = next(p for p in rows_after_shortcut if not p["is_plugin"]
+                               and p["id"] == shortcut["pane_id"])
+            assert launch_pane["pane_cwd"] == str(project.resolve())
+            tab = launch_pane["tab_id"]
+            assert launch_pane["tab_name"].startswith("ORCH ")
+            assert [p["id"] for p in rows_after_shortcut if p["tab_id"] == tab
+                    and not p["is_plugin"]] == [launch_pane["id"]]
+            assert {p["id"] for p in rows_after_shortcut if not p["is_plugin"]} - {
+                p["id"] for p in before_shortcut if not p["is_plugin"]} == {launch_pane["id"]}
+            assert not list(state.glob("completion-*.log"))
+            assert not (project / "launch-args.log").exists()
+            probe_input = "input-probe-without-newline"
+            call(destination, "action", "write-chars", "--pane-id", f'terminal_{launch_pane["id"]}', probe_input)
+            received = wait_for("recorder receives an explicit probe without a newline", lambda:
+                                data if probe_input in (data := input_log.read_text()) else None)
+            assert received == probe_input, received
+            print("PASS o runs pi-orch with argv ['codex'] and no automatic input or Neovim pane", flush=True)
+            call(destination, "action", "close-tab-by-id", str(tab))
+
+            worker_environment = os.environ.copy()
+            worker_environment["PATH"] = str(directory) + os.pathsep + worker_environment.get("PATH", "")
+
+            def launch_legacy_orchestrator(request_id):
+                request = {"request_id": request_id, "action": {
+                    "kind": "orchestrate", "session": destination, "origin": int(reference.split("_")[-1])}}
+                launched = json.loads(subprocess.check_output(
+                    [str(host), "--state-dir", str(state), "action", json.dumps(request)],
+                    env=worker_environment, text=True))
+                assert launched["state"] == "succeeded", launched
+                return launched
+
+            launch_legacy_orchestrator("legacy-orch-1")
+            parent = wait_for("legacy action launches a discoverable orchestration pane", lambda: next(
                 (a for a in discovered() if a.get("orchestrator") and a["pane"]["presence"] == "present"),
                 None))
             parent_pane = f'terminal_{parent["identity"]["pane_id"]}'
@@ -847,8 +905,6 @@ fn main() {
             prompt_file = directory / "worker-task.md"
             prompt_file.write_text(worker_prompt)
             worker_args = [*prefix, "--model", "astra", "--cwd", str(worker_path), "--prompt-file", str(prompt_file)]
-            worker_environment = os.environ.copy()
-            worker_environment["PATH"] = str(directory) + os.pathsep + worker_environment.get("PATH", "")
             invalid = subprocess.run([*prefix, "--model", "sol", "--cwd", str(project),
                                       "--prompt", "hook"], env=worker_environment, capture_output=True, text=True)
             assert invalid.returncode == 1 and "Git worktree" in invalid.stderr, invalid
@@ -912,15 +968,14 @@ fn main() {
 
             verify_grid([worker_path])
             second_worker = spawn_fixture(prefix, "w2")
-            choose_orchestrator_tool(project)
-            os.write(clients[0].fd, b"\r")
-            other = wait_for("same project launches another orchestration", lambda: next(
-                (r for r in host_call("requests") if r["request"]["action"]["kind"] == "launch_orchestrator"
-                 and r["state"] == "succeeded" and r["pane_id"] != parent["identity"]["pane_id"]), None))
+            (project / "launch-args.log").unlink()
+            other = launch_legacy_orchestrator("legacy-orch-2")
             other_log = wait_for("second orchestrator opens its own adjacent Neovim",
                                  lambda: adjacent_log(destination, other["pane_id"]))
             assert dashboard_pane in call(first, "action", "list-clients")
-            other_prefix = shlex.split(next(line for line in (project / "launch-args.log").read_text().splitlines()
+            other_arguments = wait_for("second legacy orchestrator receives its initial prompt",
+                                       (project / "launch-args.log").read_text)
+            other_prefix = shlex.split(next(line for line in other_arguments.splitlines()
                                             if line.startswith("'") and " spawn-worker " in line))
             assert prefix != other_prefix
             other_tab = next(p["tab_id"] for p in json.loads(call(destination, "action", "list-panes", "--all", "--json"))
@@ -1045,7 +1100,9 @@ fn main() {
             assert {item["agent_id"] for item in listed} == set(children), listed
             print(f"PASS Cursor spawn, worker-list and worker-read in {destination}", flush=True)
             (directory / "result.json").write_text(json.dumps(
-                {"passed": True, "orchestration": True, "sessions": sessions}, indent=2))
+                {"passed": True, "orchestration": True, "sessions": sessions,
+                 "codex_shortcut": {"executable": "pi-orch", "args": ["codex"], "cwd": str(project),
+                                    "automatic_input": False, "neovim": False}}, indent=2))
             print(f"Artifacts: {directory}", flush=True)
             return
         if args.navigation_only:

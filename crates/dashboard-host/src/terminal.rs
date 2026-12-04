@@ -56,6 +56,14 @@ pub trait TerminalHost {
     fn write_bytes(&self, session: &SessionId, pane: &PaneId, bytes: &[u8]) -> Result<(), String>;
     fn close_pane(&self, session: &SessionId, pane: &PaneId) -> Result<(), String>;
     fn new_pane(&self, session: &SessionId, options: &NewPane) -> Result<PaneId, String>;
+    fn new_orchestrator_tab(
+        &self,
+        _session: &SessionId,
+        _name: &str,
+        _options: &NewPane,
+    ) -> Result<PaneId, String> {
+        Err("orchestrator tabs are unsupported".into())
+    }
     fn orchestration_slots(
         &self,
         _session: &SessionId,

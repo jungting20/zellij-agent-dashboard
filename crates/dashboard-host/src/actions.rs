@@ -239,6 +239,7 @@ struct LaunchTarget<'a> {
 
 enum LaunchMode<'a> {
     Standard,
+    PiOrch,
     Orchestrator {
         state: &'a Path,
         origin: Option<u32>,
@@ -248,6 +249,19 @@ enum LaunchMode<'a> {
         model: WorkerModel,
         prompt: &'a str,
     },
+}
+
+impl LaunchMode<'_> {
+    fn command(&self, tool: &str) -> Result<(&'static str, &'static [&'static str]), String> {
+        if matches!(self, Self::PiOrch) {
+            return Ok(("pi-orch", &["codex"]));
+        }
+        TOOLS
+            .iter()
+            .find(|(id, _, _)| *id == tool)
+            .map(|(_, executable, flags)| (*executable, *flags))
+            .ok_or_else(|| "지원하지 않는 에이전트 도구".into())
+    }
 }
 
 fn launch(
@@ -265,10 +279,7 @@ fn launch(
         mode,
     } = target;
     let path = cwd(directory)?;
-    let (_, name, flags) = TOOLS
-        .iter()
-        .find(|(name, _, _)| *name == tool)
-        .ok_or("지원하지 않는 에이전트 도구")?;
+    let (name, flags) = mode.command(tool)?;
     let exe = executable(name)?;
     let inventory = process::inventory(deps.runner)?;
     if inventory.epochs.get(session).map(String::as_str) != Some(epoch) {
@@ -284,7 +295,7 @@ fn launch(
             Duration::from_millis(1200),
         )?;
         let reference = match mode {
-            LaunchMode::Standard => None,
+            LaunchMode::Standard | LaunchMode::PiOrch => None,
             LaunchMode::Orchestrator { origin, .. } => origin,
             LaunchMode::Worker { .. } => parent.map(|p| p.pane_id),
         };
@@ -304,7 +315,8 @@ fn launch(
             return Err("실행 대상 탭의 작업 경로가 변경되었습니다. 다시 시도하세요".into());
         }
     }
-    let orchestrator = matches!(mode, LaunchMode::Orchestrator { .. });
+    let dashboard_orchestrator = matches!(mode, LaunchMode::Orchestrator { .. });
+    let orchestrator = dashboard_orchestrator || matches!(mode, LaunchMode::PiOrch);
     // The marker lives with the parent process, including across host reloads.
     // Older orchestrators keep using their existing tab's normal pane placement.
     let grid_parent = parent
@@ -330,7 +342,7 @@ fn launch(
         fs2::FileExt::lock_exclusive(file).map_err(|e| e.to_string())?;
     }
     let mut args = vec![format!("ZAD_LAUNCH_ID={}", request.request_id).into()];
-    if orchestrator {
+    if dashboard_orchestrator {
         args.push(format!("ZAD_GRID_LAUNCH={}", request.request_id).into());
     }
     args.push(exe.into_os_string());
@@ -338,6 +350,10 @@ fn launch(
     let mut label = tool.to_owned();
     let invocation = match mode {
         LaunchMode::Standard => None,
+        LaunchMode::PiOrch => {
+            label = format!("{} 오케스트레이터", OrchestratorTool::Codex.label());
+            None
+        }
         LaunchMode::Orchestrator { state, .. } => {
             let tool =
                 OrchestratorTool::from_id(tool).ok_or("지원하지 않는 오케스트레이터 도구")?;
@@ -386,15 +402,15 @@ fn launch(
         locked.commit()?;
     }
     let session_id = SessionId(session.into());
-    let slots = if orchestrator {
-        let name = format!(
-            "ORCH {} · {}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            request.request_id
-        );
+    let tab_name = format!(
+        "ORCH {} · {}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        request.request_id
+    );
+    let slots = if dashboard_orchestrator {
         Some(
             deps.terminal
-                .orchestration_slots(&session_id, &path, &name)?,
+                .orchestration_slots(&session_id, &path, &tab_name)?,
         )
     } else {
         None
@@ -415,6 +431,10 @@ fn launch(
         args,
     };
     let pane = pane_number(&match (mode, parent) {
+        (LaunchMode::PiOrch, _) => {
+            deps.terminal
+                .new_orchestrator_tab(&session_id, &tab_name, &options)?
+        }
         (LaunchMode::Worker { .. }, Some(parent)) if grid_parent.is_some() => deps
             .terminal
             .new_worker(&session_id, &options, parent.pane_id)?,
@@ -691,6 +711,10 @@ fn execute(
         } => {
             let (tool, mode) = match &request.action {
                 Action::Launch { tool, .. } => (tool.as_str(), LaunchMode::Standard),
+                Action::LaunchOrchestrator {
+                    tool: OrchestratorTool::Codex,
+                    ..
+                } => (OrchestratorTool::Codex.id(), LaunchMode::PiOrch),
                 Action::LaunchOrchestrator { tool, .. } => (
                     tool.id(),
                     LaunchMode::Orchestrator {
@@ -701,7 +725,7 @@ fn execute(
                 _ => unreachable!("matched launch action"),
             };
             let path = self::cwd(cwd)?;
-            if matches!(mode, LaunchMode::Orchestrator { .. }) {
+            if !matches!(mode, LaunchMode::Standard) {
                 git(&path, &["rev-parse", "--show-toplevel"], deps).map_err(|error| {
                     format!("오케스트레이터는 Git 저장소에서 실행해야 합니다: {error}")
                 })?;
@@ -714,10 +738,7 @@ fn execute(
                 return Err("Zellij session changed or exited".into());
             }
             // Validate the tool before creating any Zellij resources.
-            let (_, executable_name, _) = TOOLS
-                .iter()
-                .find(|(name, _, _)| *name == tool)
-                .ok_or("지원하지 않는 에이전트 도구")?;
+            let (executable_name, _) = mode.command(tool)?;
             executable(executable_name)?;
             let existing = find_launch_tab(
                 inventory.epochs.keys().map(String::as_str),
@@ -734,7 +755,7 @@ fn execute(
                         .filter(|name| !name.is_empty())
                         .ok_or("프로젝트 이름을 확인할 수 없습니다")?;
                     let new_session = !inventory.epochs.contains_key(project);
-                    let tab = if new_session || !matches!(mode, LaunchMode::Orchestrator { .. }) {
+                    let tab = if new_session || matches!(mode, LaunchMode::Standard) {
                         Some(deps.terminal.create_project_tab(
                             &SessionId(project.into()),
                             &path,
