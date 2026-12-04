@@ -93,7 +93,6 @@ fn tool(command: &str) -> Option<&'static str> {
         "agent" => Some("cursor"),
         "agy" => Some("gemini"),
         "hermes" => Some("hermes"),
-        "pi" => Some("pi"),
         "gemini" => Some("gemini"),
         "node" => {
             let script = args.next()?;
@@ -101,8 +100,6 @@ fn tool(command: &str) -> Option<&'static str> {
                 Some("claude")
             } else if script.contains("/@openai/codex/") {
                 (!codex_app_server(args)).then_some("codex")
-            } else if script.contains("/pi-coding-agent/") {
-                Some("pi")
             } else if script.contains("/@google/gemini-cli/") {
                 Some("gemini")
             } else {
@@ -112,6 +109,135 @@ fn tool(command: &str) -> Option<&'static str> {
         _ if first.contains("/claude/versions/") => Some("claude"),
         _ => None,
     }
+}
+
+fn pi_command(executable: &Path, argv0: &str, script: Option<&str>) -> bool {
+    let name = Path::new(argv0).file_name().and_then(|name| name.to_str());
+    match (executable.file_name().and_then(|name| name.to_str()), name) {
+        (Some("pi"), Some("pi")) => true,
+        // Pi rewrites Node's process title and clears the remaining argv bytes.
+        (Some("node"), Some("pi")) => script.is_none_or(str::is_empty),
+        (Some("node"), Some("node")) => script.map(Path::new).is_some_and(|path| {
+            path.ends_with("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")
+                || path.ends_with("node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessLocation {
+    session: String,
+    pane: u32,
+    cwd: String,
+}
+
+impl ProcessLocation {
+    fn from_env(mut get: impl FnMut(&str) -> Option<String>) -> Option<Self> {
+        Some(Self {
+            session: get("ZELLIJ_SESSION_NAME")?,
+            pane: get("ZELLIJ_PANE_ID")?.parse().ok()?,
+            cwd: get("PWD").unwrap_or_default(),
+        })
+    }
+}
+
+fn pi_location(process: &Process) -> Option<ProcessLocation> {
+    let name = process
+        .command
+        .split_whitespace()
+        .next()
+        .and_then(|arg| Path::new(arg).file_name());
+    // Use ps only as a prefilter. Its flattened command cannot distinguish
+    // an argument containing spaces from multiple arguments.
+    if name == Some("pi".as_ref()) || process.command.contains("/pi-coding-agent/") {
+        return pi_process(process.pid);
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn location_from_nul_env<'a>(
+    env: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Option<ProcessLocation> {
+    ProcessLocation::from_env(|key| {
+        env.clone()
+            .find_map(|var| var.strip_prefix(key.as_bytes())?.strip_prefix(b"="))
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .map(str::to_owned)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn pi_process(pid: u32) -> Option<ProcessLocation> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
+    let mut len = 0;
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    let mut data = vec![0; len];
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            data.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0).then_some(())?;
+    pi_procargs(data.get(..len)?)
+}
+
+#[cfg(target_os = "macos")]
+fn pi_procargs(data: &[u8]) -> Option<ProcessLocation> {
+    let (argc, data) = data.split_at_checked(std::mem::size_of::<libc::c_int>())?;
+    let argc = libc::c_int::from_ne_bytes(argc.try_into().ok()?);
+    let end = data.iter().position(|byte| *byte == 0)?;
+    let (executable, data) = data.split_at(end);
+    let start = data.iter().position(|byte| *byte != 0)?;
+    let mut fields = data[start..].split(|byte| *byte == 0);
+    let mut args = fields.by_ref().take(argc.try_into().ok()?);
+    let matches = pi_command(
+        Path::new(std::str::from_utf8(executable).ok()?),
+        std::str::from_utf8(args.next()?).ok()?,
+        args.next().map(std::str::from_utf8).transpose().ok()?,
+    );
+    matches.then_some(())?;
+    // A rewritten process title can hide the entire environment from ps.
+    args.for_each(drop);
+    location_from_nul_env(fields)
+}
+
+#[cfg(target_os = "linux")]
+fn pi_process(pid: u32) -> Option<ProcessLocation> {
+    let data = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let mut args = data.split(|byte| *byte == 0);
+    let matches = pi_command(
+        &executable,
+        std::str::from_utf8(args.next()?).ok()?,
+        args.next().map(std::str::from_utf8).transpose().ok()?,
+    );
+    matches.then_some(())?;
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    location_from_nul_env(env.split(|byte| *byte == 0))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn pi_process(_pid: u32) -> Option<ProcessLocation> {
+    None
 }
 
 pub(crate) fn server_socket(process: &Process) -> Option<std::path::PathBuf> {
@@ -191,8 +317,17 @@ fn parse_inventory_with_sessions(
     }
     let mut found = Vec::new();
     for process in &processes {
-        let Some(tool) = tool(&process.command) else {
-            continue;
+        let (tool, location) = if let Some(location) = pi_location(process) {
+            ("pi", location)
+        } else {
+            let Some(tool) = tool(&process.command) else {
+                continue;
+            };
+            let Some(location) = ProcessLocation::from_env(|key| env_value(&process.command, key))
+            else {
+                continue;
+            };
+            (tool, location)
         };
         if disconnected_servers
             .iter()
@@ -200,21 +335,14 @@ fn parse_inventory_with_sessions(
         {
             continue;
         }
-        let Some(session) = env_value(&process.command, "ZELLIJ_SESSION_NAME") else {
-            continue;
-        };
         // Rename does not update existing processes' argv or environment.
         // Bind descendants to their server, even when the old name was reused.
         let session = server_names
             .iter()
             .find(|(pid, _)| is_ancestor(&processes, **pid, process.pid))
             .map(|(_, name)| name.clone())
-            .unwrap_or(session);
-        let Some(pane) =
-            env_value(&process.command, "ZELLIJ_PANE_ID").and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
+            .unwrap_or(location.session);
+        let pane = location.pane;
         let Some(epoch) = servers.get(&session) else {
             continue;
         };
@@ -232,7 +360,7 @@ fn parse_inventory_with_sessions(
                 process_started: process.started.clone(),
             },
             tool: tool.into(),
-            cwd: env_value(&process.command, "PWD").unwrap_or_default(),
+            cwd: location.cwd,
         });
     }
     // Node launchers and native children may both have the same pane environment.
@@ -298,6 +426,103 @@ pub fn inventory(runner: &dyn CommandRunner) -> Result<Inventory, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_pi_executable_title_and_node_entrypoints() {
+        for (executable, argv0, script) in [
+            ("/bin/pi", "/bin/pi", None),
+            ("/bin/node", "pi", Some("")),
+            ("/bin/node", "pi", None),
+            ("/bin/node", "/bin/node", Some("/Library/User Packages/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")),
+            ("/bin/node", "node", Some("./node_modules/@mariozechner/pi-coding-agent/dist/cli.js")),
+        ] {
+            assert!(pi_command(Path::new(executable), argv0, script), "{argv0}: {script:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_pi_like_processes_and_argument_text() {
+        let cli = "/pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+        let cli_with_extra_text = format!("{cli} backup");
+        for (executable, argv0, script) in [
+            ("/bin/echo", "echo", Some("pi")),
+            ("/bin/sleep", "pi", None),
+            ("/bin/pi-helper", "/bin/pi-helper", None),
+            ("/bin/sh", "sh", Some(cli)),
+            ("/bin/node", "pi", Some("server.js")),
+            ("/bin/node", "node", Some("server.js")),
+            ("/bin/node", "node", Some(cli_with_extra_text.as_str())),
+            (
+                "/bin/node",
+                "node",
+                Some("/tmp/pi-coding-agent/dist/bundle/cli.js"),
+            ),
+            (
+                "/bin/node",
+                "node",
+                Some("/tmp/node_modules/@unrelated/pi-coding-agent/dist/bundle/cli.js"),
+            ),
+            (
+                "/bin/node",
+                "node",
+                Some("/pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/rpc-entry.js"),
+            ),
+        ] {
+            assert!(
+                !pi_command(Path::new(executable), argv0, script),
+                "{argv0}: {script:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_only_the_node_script_argument_from_macos_process_data() {
+        let cli = "/pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+        for (argc, tail, expected) in [
+            (2_i32, format!("node\0{cli}\0"), true),
+            (2, format!("node\0{cli} backup\0"), false),
+            (3, format!("node\0server.js\0{cli}\0"), false),
+            (1, format!("node\0{cli}\0"), false),
+            (3, "pi\0\0\0\0\0".into(), true),
+            (3, format!("node\0{cli}\0ZELLIJ_PANE_ID=88\0"), true),
+        ] {
+            let mut data = argc.to_ne_bytes().to_vec();
+            data.extend(b"/bin/node\0\0\0");
+            data.extend(tail.as_bytes());
+            data.extend(b"ZELLIJ_SESSION_NAME=my session\0ZELLIJ_PANE_ID=7\0PWD=/a path\0");
+            assert_eq!(
+                pi_procargs(&data),
+                expected.then(|| ProcessLocation {
+                    session: "my session".into(),
+                    pane: 7,
+                    cwd: "/a path".into(),
+                }),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_recognizes_existing_tools() {
+        for (command, expected) in [
+            ("/bin/claude", "claude"),
+            ("node /pkg/@anthropic-ai/claude-code/cli.js", "claude"),
+            ("/bin/codex", "codex"),
+            ("node /pkg/@openai/codex/bin/codex.js", "codex"),
+            ("/bin/agent", "cursor"),
+            ("/bin/agy", "gemini"),
+            ("/bin/gemini", "gemini"),
+            ("node /pkg/@google/gemini-cli/dist/index.js", "gemini"),
+            ("/bin/hermes", "hermes"),
+        ] {
+            assert_eq!(tool(command), Some(expected), "{command}");
+        }
+        assert_eq!(
+            tool("node server.js /tmp/pi-coding-agent/dist/cli.js"),
+            None
+        );
+    }
 
     #[test]
     fn discovers_session_names_with_spaces_and_ignores_unrelated_commands() {
