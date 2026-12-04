@@ -488,3 +488,15 @@ Zellij 0.46.1에서 `python3 scripts/smoke.py --orchestration-only --installed`�
 부모와 워커는 실제 CLI 인자를 기록하는 Codex fixture로 실행했다. 기록용 Neovim은 일반 실행과 같은 사용자 init.lua 표식, 완료 로그의 절대 경로와 읽기 전용 옵션을 보고했다. 배치 후 두 편집기에 각각 자기 워커의 완료 기록만 나타났다. 설치한 collector를 reload하고 대시보드를 다시 열어 부모·워커 계층을 확인했다. 상태 저장 형식은 유지했다.
 
 설치 스크립트는 전용 기본 KDL과 워커 0~256개에 해당하는 swap KDL을 설치한다. 적용한 swap은 pane을 너비 우선으로 채우므로 host가 실제 pane ID를 기준으로 순서를 복원한 뒤 좌표를 확인한다. 별도 45×12 세션 `zad-layout-small-391`에서는 워커 5개일 때 행의 y가 0, 4, 8이었다. 여섯 번째 `new-pane`은 `No room for a new pane`으로 거절됐으며 기존 terminal 7개가 남았다. 256은 설치한 규칙의 범위이며 실제 수용량은 화면 크기에 따라 달라진다.
+
+## 2026-12-04 Pi 프로세스 발견과 생존 추적
+
+macOS의 Pi 1.8.0에서 pnpm이 제공하는 `pi` 실행 파일과 Node 24.22.1의 실제 스크립트 인자 `@earendil-works/pi-coding-agent/dist/bundle/cli.js`를 확인했다. 초기 검증에서 Pi가 프로세스 제목을 `pi`로 바꾼 뒤 `ps` 결과에서 Zellij 환경 변수가 사라졌다. 호스트는 Pi의 실행 파일과 인자, pane 소속을 운영체제의 프로세스 데이터에서 확인한다. Linux 경로는 procfs를 사용하며, 실기 검증 환경은 macOS다.
+
+Zellij 0.46.1의 임시 세션 `zad-pi-038895e4`에서 Node 진입점과 pnpm 실행 파일로 실제 Pi를 실행했다. Node의 제목이 `pi`로 바뀌어도 PID와 실행 세대가 유지됐다. `pi`라는 이름의 네이티브 실행 파일은 별도 fixture로 검증했다. 일반 Node 스크립트 뒤에 붙은 Pi 경로, Pi 경로 뒤에 공백이 들어간 스크립트 파일명, 다른 스코프의 동명 패키지, 셸 인자는 모두 제외됐다. 대시보드는 세 실행을 `Pi`와 `found`로 표시했다. 두 번째 클라이언트와 collector reload 이후에도 실행 세대가 유지됐고, pane을 닫자 스냅샷과 대시보드에서 세 실행이 사라졌다. 실제 Pi는 오프라인 모드에서 프롬프트 없이 열었다. 재현 스크립트는 `.local/verify-pi.py`이며 결과는 `.local/pi-038895e4/result.json`에 있다.
+
+`bash scripts/check.sh`의 포맷 검사, workspace 테스트 145개, host와 WASM Clippy가 통과했다. 수동 성능 테스트 1개는 제외됐다. `bash scripts/build.sh`로 release host와 `wasm32-wasip1` 플러그인을 빌드했고, WASM의 `_start` 함수 내보내기를 확인했다.
+
+`bash scripts/install.sh`로 설치하고 실행 중인 7개 세션에 적용했다. `study`, `운영`, `zellij-with-code-agent`, `loop`, `pi-orch`, `14138043e18b`는 기존 collector를 reload했다. `14138043e18b`의 첫 요청에서는 collector가 스냅샷을 갱신하지 못했다. 다시 연결한 뒤에는 collector가 기존 이름 `wiki`로 응답했고 poll이 증가했다. `pi-orch-approval-13179`에서는 삭제된 작업 디렉터리로 인한 명령 실행 오류를 확인했다. 존재하는 경로에서 collector를 시작하고 응답을 확인한 뒤 이전 collector를 닫았다. 다른 worktree가 공유 설치 경로에 기록한 뒤 Pi 빌드를 다시 설치했다. 최종 확인에서 각 세션의 collector가 하나씩 응답했고 열려 있는 대시보드는 없었다. 설치 파일은 빌드 산출물과 일치했다. 세션별 응답과 해시는 `.local/apply-pi.json`에 기록했다.
+
+커밋을 푸시한 뒤 공유 설치 파일을 다시 검사했다. `feat/codex-orch-shortcut` worktree의 host가 같은 경로에 재설치되어 Pi 빌드와 해시가 달랐다. WASM은 두 빌드에서 동일했다. 세션 응답은 Pi 빌드를 적용한 시점의 결과이며, 공유 경로에 Pi host를 유지하는 작업은 동시 설치로 차단됐다.
