@@ -141,12 +141,8 @@ impl<'a> ZellijCli<'a> {
         session: &SessionId,
         cwd: &Path,
         name: &str,
-        layout: Option<&Path>,
+        tab_args: Vec<OsString>,
     ) -> Result<u32, String> {
-        let layout_args: Vec<OsString> = layout
-            .into_iter()
-            .flat_map(|path| ["--layout".into(), path.as_os_str().to_owned()])
-            .collect();
         let clients = self.action(
             session,
             vec!["list-clients".into()],
@@ -168,6 +164,7 @@ done
 "$1" --session "$2" action new-tab --name "$4" --cwd "$3" --no-focus "${@:5}"
 sleep .2
 "#;
+            let created_name = (!tab_args.is_empty()).then_some(name);
             let mut spec = CommandSpec::new("/usr/bin/script", Some(Duration::from_secs(8)), 0)
                 .args([
                     OsString::from("-q"),
@@ -181,7 +178,7 @@ sleep .2
                     cwd.as_os_str().to_owned(),
                     name.into(),
                 ])
-                .args(layout_args);
+                .args(tab_args);
             spec.capture = false;
             spec.hold_stdin = true;
             spec.env = ["ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"]
@@ -191,7 +188,7 @@ sleep .2
             spec.env
                 .push(("TERM".into(), Some("xterm-256color".into())));
             command::output(self.runner, spec)?;
-            return self.wait_named_tab(session, cwd, None, layout.map(|_| name));
+            return self.wait_named_tab(session, cwd, None, created_name);
         }
         let bytes = self.action(
             session,
@@ -204,7 +201,7 @@ sleep .2
                 "--no-focus".into(),
             ]
             .into_iter()
-            .chain(layout_args)
+            .chain(tab_args)
             .collect(),
             Duration::from_secs(5),
             128 * 1024,
@@ -550,6 +547,35 @@ impl TerminalHost for ZellijCli<'_> {
         let number = id.parse::<u32>().map_err(|_| "invalid created pane ID")?;
         Ok(pane_id(number))
     }
+    fn new_orchestrator_tab(
+        &self,
+        session: &SessionId,
+        name: &str,
+        options: &NewPane,
+    ) -> Result<PaneId, String> {
+        let mut args = vec![
+            "--layout-string".into(),
+            r#"layout { pane; pane size=1 borderless=true { plugin location="zellij:compact-bar"; }; }"#.into(),
+            "--".into(),
+            options.program.clone(),
+        ];
+        args.extend(options.args.iter().cloned());
+        let tab = self.create_tab(session, &options.cwd, name, args)?;
+        let panes = self.tiled_panes(session, tab)?;
+        let [pane] = panes.as_slice() else {
+            return Err(format!(
+                "오케스트레이션 탭 {tab}의 시작 pane을 확인할 수 없습니다"
+            ));
+        };
+        let pane = pane_id(pane.id);
+        self.pane_action(
+            session,
+            &pane,
+            "rename-pane",
+            vec![options.title.clone().into()],
+        )?;
+        Ok(pane)
+    }
     fn orchestration_slots(
         &self,
         session: &SessionId,
@@ -558,7 +584,7 @@ impl TerminalHost for ZellijCli<'_> {
     ) -> Result<OrchestrationSlots, String> {
         let layout = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is missing")?)
             .join(".config/zellij/layouts/agent-dashboard-orchestration.kdl");
-        let tab = self.create_tab(session, cwd, name, Some(&layout))?;
+        let tab = self.create_tab(session, cwd, name, vec!["--layout".into(), layout.into()])?;
         let panes = self.tiled_panes(session, tab)?;
         match panes.as_slice() {
             [parent, editor]
@@ -602,7 +628,7 @@ impl TerminalHost for ZellijCli<'_> {
         new_session: bool,
     ) -> Result<u32, String> {
         if !new_session {
-            return self.create_tab(session, cwd, &session.0, None);
+            return self.create_tab(session, cwd, &session.0, vec![]);
         }
         // Let Zellij resolve the user's configured default layout and swap layout.
         let mut spec = CommandSpec::new(
