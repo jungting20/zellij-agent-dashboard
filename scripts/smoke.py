@@ -756,6 +756,17 @@ exec /bin/cat > pi-orch-input.log
             destination = sessions[1]
             reference = call(destination, "action", "new-pane", "--cwd", str(project), "--", "/bin/sh").strip()
 
+            def verify_tab_bar(tab_id, panes):
+                tiled = [p for p in panes if p["tab_id"] == tab_id
+                         and not p["is_floating"] and not p["is_suppressed"]]
+                bars = [p for p in tiled if p["is_plugin"] and p["plugin_url"] == "zellij:compact-bar"]
+                assert len(bars) == 1, f"expected one compact bar in tab {tab_id}, found {len(bars)}"
+                bar = bars[0]
+                terminals = [p for p in tiled if not p["is_plugin"]]
+                assert bar["pane_rows"] == 1 and bar["pane_x"] == 0, bar
+                assert bar["pane_y"] == max(p["pane_y"] + p["pane_rows"] for p in terminals), bar
+                assert bar["pane_columns"] == max(p["pane_x"] + p["pane_columns"] for p in terminals), bar
+
             call(destination, "action", "write-chars", "--pane-id", reference, "echo ORIGINAL-TAB-ALIVE")
             call(destination, "action", "write", "--pane-id", reference, "13")
 
@@ -791,7 +802,8 @@ exec /bin/cat > pi-orch-input.log
                 (r for r in host_call("requests") if r["request"]["action"]["kind"] == "launch_orchestrator"
                  and r["state"] in ("succeeded", "failed")), None))
             assert shortcut["state"] == "succeeded", shortcut
-            assert (project / "pi-orch-args.log").read_text() == "codex\n"
+            args_log = project / "pi-orch-args.log"
+            wait_for("pi-orch receives the Codex profile", lambda: args_log.read_text() == "codex\n")
             input_log = project / "pi-orch-input.log"
             wait_for("pi-orch fixture records raw pane input in the selected Git directory", input_log.exists)
             wait_for("dashboard returns after launching pi-orch", lambda: any(
@@ -816,7 +828,20 @@ exec /bin/cat > pi-orch-input.log
             received = wait_for("recorder receives an explicit probe without a newline", lambda:
                                 data if probe_input in (data := input_log.read_text()) else None)
             assert received == probe_input, received
-            print("PASS o runs pi-orch with argv ['codex'] and no automatic input or Neovim pane", flush=True)
+            verify_tab_bar(tab, rows_after_shortcut)
+            # Match pi-orch's first worker: it opens its notes pane to the right.
+            notes = call(destination, "run", "--tab-id", str(tab), "--direction", "right",
+                         "--no-focus", "--name", "pi-orch notes", "--", "/bin/cat").strip()
+            shortcut_panes = [p for p in json.loads(call(destination, "action", "list-panes", "--all", "--json"))
+                              if p["tab_id"] == tab and not p["is_plugin"]]
+            orchestrator, record = sorted(shortcut_panes, key=lambda p: p["pane_x"])
+            assert orchestrator["id"] == launch_pane["id"] and f'terminal_{record["id"]}' == notes
+            assert orchestrator["pane_y"] == record["pane_y"] == 0
+            assert orchestrator["pane_x"] + orchestrator["pane_columns"] == record["pane_x"]
+            call(destination, "action", "apply-tiled-swap-layout", "--tab-id", str(tab), "dashboard-workers")
+            tabs = json.loads(call(destination, "action", "list-tabs", "--layout", "--json"))
+            assert next(t for t in tabs if t["tab_id"] == tab)["active_swap_layout_name"] == "dashboard-workers"
+            print("PASS o loads the installed layout and leaves room for pi-orch notes", flush=True)
             call(destination, "action", "close-tab-by-id", str(tab))
 
             worker_environment = os.environ.copy()
@@ -841,17 +866,6 @@ exec /bin/cat > pi-orch-input.log
             pane_rows = json.loads(call(destination, "action", "list-panes", "--json", "--all"))
             reference_row = next(p for p in pane_rows if p["id"] == int(reference.split("_")[-1]) and not p["is_plugin"])
             assert parent["pane"]["tab_id"] != reference_row["tab_id"]
-
-            def verify_tab_bar(tab_id, panes):
-                tiled = [p for p in panes if p["tab_id"] == tab_id
-                         and not p["is_floating"] and not p["is_suppressed"]]
-                bars = [p for p in tiled if p["is_plugin"] and p["plugin_url"] == "zellij:compact-bar"]
-                assert len(bars) == 1, f"expected one compact bar in tab {tab_id}, found {len(bars)}"
-                bar = bars[0]
-                terminals = [p for p in tiled if not p["is_plugin"]]
-                assert bar["pane_rows"] == 1 and bar["pane_x"] == 0, bar
-                assert bar["pane_y"] == max(p["pane_y"] + p["pane_rows"] for p in terminals), bar
-                assert bar["pane_columns"] == max(p["pane_x"] + p["pane_columns"] for p in terminals), bar
 
             verify_tab_bar(parent["pane"]["tab_id"], pane_rows)
             wait_for("o returns to the dashboard after launch", lambda: any(
@@ -1102,7 +1116,8 @@ exec /bin/cat > pi-orch-input.log
             (directory / "result.json").write_text(json.dumps(
                 {"passed": True, "orchestration": True, "sessions": sessions,
                  "codex_shortcut": {"executable": "pi-orch", "args": ["codex"], "cwd": str(project),
-                                    "automatic_input": False, "neovim": False}}, indent=2))
+                                    "installed_swap": "dashboard-workers", "automatic_input": False,
+                                    "notes_slot_available": True}}, indent=2))
             print(f"Artifacts: {directory}", flush=True)
             return
         if args.navigation_only:

@@ -23,6 +23,7 @@ pub struct OrchestrationSlots {
     pub record: u32,
 }
 
+#[derive(Clone)]
 pub struct NewPane {
     pub replace: Option<u32>,
     pub tab_id: Option<u32>,

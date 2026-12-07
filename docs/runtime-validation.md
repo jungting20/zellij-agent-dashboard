@@ -500,3 +500,15 @@ Zellij 0.46.1의 임시 세션 `zad-pi-038895e4`에서 Node 진입점과 pnpm �
 `bash scripts/install.sh`로 설치하고 실행 중인 7개 세션에 적용했다. `study`, `운영`, `zellij-with-code-agent`, `loop`, `pi-orch`, `14138043e18b`는 기존 collector를 reload했다. `14138043e18b`의 첫 요청에서는 collector가 스냅샷을 갱신하지 못했다. 다시 연결한 뒤에는 collector가 기존 이름 `wiki`로 응답했고 poll이 증가했다. `pi-orch-approval-13179`에서는 삭제된 작업 디렉터리로 인한 명령 실행 오류를 확인했다. 존재하는 경로에서 collector를 시작하고 응답을 확인한 뒤 이전 collector를 닫았다. 다른 worktree가 공유 설치 경로에 기록한 뒤 Pi 빌드를 다시 설치했다. 최종 확인에서 각 세션의 collector가 하나씩 응답했고 열려 있는 대시보드는 없었다. 설치 파일은 빌드 산출물과 일치했다. 세션별 응답과 해시는 `.local/apply-pi.json`에 기록했다.
 
 커밋을 푸시한 뒤 공유 설치 파일을 다시 검사했다. `feat/codex-orch-shortcut` worktree의 host가 같은 경로에 재설치되어 Pi 빌드와 해시가 달랐다. WASM은 두 빌드에서 동일했다. 세션 응답은 Pi 빌드를 적용한 시점의 결과이며, 공유 경로에 Pi host를 유지하는 작업은 동시 설치로 차단됐다.
+
+## 2026-12-07 Codex 오케스트레이션 탭의 설치 레이아웃
+
+Zellij 0.46.1에서 설치 KDL과 `new-tab`의 시작 명령을 함께 전달하면 KDL에 정의된 `/bin/cat` 두 개가 실행됐다. 호스트는 KDL을 읽어 전용 탭을 만든 뒤 기록용 슬롯을 닫고 오케스트레이터 슬롯을 `pi-orch codex`로 교체한다. 시작 시 하단 compact-bar와 실행 pane 하나가 남는다.
+
+`python3 scripts/smoke.py --orchestration-only --installed`에서 수정 전 설치본은 Codex 탭에 `dashboard-workers` swap 레이아웃을 적용할 수 없었다. 수정 후 설치본은 같은 검사를 통과했다. 선택한 Git 경로, `codex` 인자, 첫 워커 전 단일 실행 pane과 오른쪽 notes pane의 위치도 확인했다. Cursor의 기록용 Neovim과 워커 모델 두 종류, 기존 Codex `orchestrate` 액션의 워커 배치는 CLI fixture로 검증했다.
+
+별도 임시 세션에서는 실제 `pi-orch`, Pi 1.8.0, Neovim 0.12.1을 사용했다. 대시보드에서 기존 세션으로 실행하는 경우와 연결된 클라이언트가 없는 새 프로젝트 세션으로 실행하는 경우를 모두 확인했다. 실제 `start_worker`로 시험용 Codex 워커 두 개를 시작하자 오른쪽에 Neovim 하나가 열렸다. 두 워커가 같은 notes 파일을 받았고 `worker-complete`로 추가한 두 기록이 같은 편집기에 자동으로 표시됐다. 모델 요청 없이 검증했다. 첫 시도에서 시험 PTY가 Neovim의 터미널 응답 요청에 답하지 못해 시작 확인 화면에 멈췄다. 확인 입력으로 시작을 끝낸 뒤 기록의 자동 갱신을 검증했다.
+
+`bash scripts/check.sh`에서 포맷, workspace 테스트 145개와 네이티브·WASI Clippy를 통과했다. 기존 수동 성능 테스트 1개는 제외됐다. `bash scripts/build.sh`와 `bash scripts/install.sh`를 실행하고 WASM의 `_start` 함수와 설치된 host, WASM, 기본·swap KDL을 확인했다.
+
+실행 중인 7개 세션의 collector를 reload했다. `pi-orch-approval-13179`에서는 일반 reload 요청이 별도 인스턴스를 만들었고 이 인스턴스는 호스트 명령 실행에 실패했다. 새 인스턴스를 정리하고 기존 plugin ID 8을 지정해 reload했다. 7개 세션 모두에서 collector가 하나씩 응답했고 poll이 1에서 2로 증가했다. 열려 있는 대시보드는 없었다. 세션별 결과는 `.local/apply-codex-layout.json`에 기록했다.

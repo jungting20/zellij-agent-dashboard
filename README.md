@@ -66,7 +66,7 @@ CLI에서는 `bash scripts/open-dashboard.sh SESSION_NAME`으로 같은 동작�
 
 대시보드에서 `o`를 누르고 최근 경로를 고르거나 Git 저장소의 절대 경로를 입력한 뒤 Enter를 누른다. 방향키 또는 `j`/`k`로 Codex나 Cursor를 선택하고 Enter로 실행한다. 두 선택 화면에서 Esc 또는 Ctrl+C로 취소할 수 있다. 선택한 경로가 열린 세션을 찾고, 후보가 없으면 폴더 이름을 프로젝트 세션으로 사용한다. 실행마다 대상 세션에 새 전용 탭이 열린다. 대시보드는 열린 상태를 유지한다.
 
-Codex를 선택하면 선택한 작업 디렉터리에서 `pi-orch codex`를 실행한다. `pi-orch`가 초기화, 워커 실행, 완료 기록을 관리한다. 대시보드는 새 탭에 실행 pane 하나만 만들며, 초기 프롬프트와 Neovim 준비는 `pi-orch`에 맡긴다.
+Codex를 선택하면 Zellij가 `~/.config/zellij/layouts/agent-dashboard-orchestration.kdl`을 읽어 전용 탭을 연다. 대시보드는 기록용 슬롯을 닫고 오케스트레이터 슬롯에 선택한 작업 디렉터리에서 `pi-orch codex`를 실행한다. 탭은 하단 compact-bar와 실행 pane 하나로 시작한다. `pi-orch`는 첫 워커를 시작할 때 오른쪽에 완료 기록용 Neovim을 연다.
 
 Cursor를 선택하면 첫 행 왼쪽에 오케스트레이터가, 오른쪽에 완료 기록을 여는 Neovim이 놓인다. 워커는 둘째 행부터 생성 순서대로 한 행에 최대 네 개씩 놓인다. 다른 탭을 보고 있어도 워커는 부모 탭에 추가된다.
 
