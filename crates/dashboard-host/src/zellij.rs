@@ -553,28 +553,17 @@ impl TerminalHost for ZellijCli<'_> {
         name: &str,
         options: &NewPane,
     ) -> Result<PaneId, String> {
-        let mut args = vec![
-            "--layout-string".into(),
-            r#"layout { pane; pane size=1 borderless=true { plugin location="zellij:compact-bar"; }; }"#.into(),
-            "--".into(),
-            options.program.clone(),
-        ];
-        args.extend(options.args.iter().cloned());
-        let tab = self.create_tab(session, &options.cwd, name, args)?;
-        let panes = self.tiled_panes(session, tab)?;
-        let [pane] = panes.as_slice() else {
-            return Err(format!(
-                "오케스트레이션 탭 {tab}의 시작 pane을 확인할 수 없습니다"
-            ));
-        };
-        let pane = pane_id(pane.id);
-        self.pane_action(
+        let slots = self.orchestration_slots(session, &options.cwd, name)?;
+        // pi-orch opens its own notes pane when it starts the first worker.
+        self.close_pane(session, &pane_id(slots.record))?;
+        self.new_pane(
             session,
-            &pane,
-            "rename-pane",
-            vec![options.title.clone().into()],
-        )?;
-        Ok(pane)
+            &NewPane {
+                tab_id: Some(slots.tab),
+                replace: Some(slots.parent),
+                ..options.clone()
+            },
+        )
     }
     fn orchestration_slots(
         &self,

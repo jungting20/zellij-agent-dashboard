@@ -116,7 +116,7 @@ Claude 훅은 현재 pane의 실제 Claude 프로세스가 자신의 조상인�
 
 각 화면은 단일 목록의 선택을 실행 ID로 유지한다. 검색이나 정렬에 따라 표시 위치가 달라져도 선택한 실행이 보이면 그 ID를 유지한다. 상태 긴급도 정렬, 검색, 크기 제한, 한국어 폭 계산과 제어 문자 제거를 코어에서 처리한다. 세션·탭 그룹과 부모·자식 계층을 표시한다. 고정·별칭을 편집·저장하고, 이 대시보드가 실행한 에이전트는 launch ID로 발견된 프로세스와 연결해 부모 정보를 저장한다. 수동 실행의 부모 관계는 추정하지 않는다. 프로젝트 이름은 행에 표시하며 프로젝트별 독립 그룹은 없다. 현재 활동 화면은 최신 변화 하나를 표시한다.
 
-대시보드의 `o` 메뉴에서 Codex를 고르면 호스트는 새 전용 탭에 `pi-orch codex`를 실행한다. 초기 프롬프트, 워커 실행, Neovim 완료 기록은 `pi-orch`가 관리한다.
+대시보드의 `o` 메뉴에서 Codex를 고르면 호스트는 Cursor와 같은 설치 레이아웃 `~/.config/zellij/layouts/agent-dashboard-orchestration.kdl`로 전용 탭을 연다. 호스트는 `record-slot`을 닫고 `orchestrator-slot`을 `pi-orch codex` 실행 pane으로 교체한다. 초기 프롬프트, 워커 실행, 첫 워커를 시작할 때 열리는 Neovim 완료 기록은 `pi-orch`가 관리한다. Cursor와 기존 Codex `orchestrate` 액션은 두 슬롯을 오케스트레이터와 대시보드 완료 기록용 Neovim에 사용한다.
 
 Cursor 오케스트레이터와 기존 Codex `orchestrate` 액션의 초기 프롬프트는 현재 실행의 launch ID와 상태 경로를 포함한 `spawn-worker` 호출을 제공한다. 호스트는 launch ID로 오케스트레이터의 실행 세대를 확인하고 같은 저장소의 별도 Git worktree에서 워커를 연다. 기존 Codex 워커 모델 `sol`과 `astra`는 각각 `gpt-6.2-sol`과 `gpt-6.2-astra`에 대응한다. 워커의 launch 기록은 부모의 agent ID를 저장한다.
 
