@@ -40,6 +40,13 @@ const TOOLS: &[(&str, &str, &[&str])] = &[
     ("pi", "pi", &["--approve"]),
 ];
 
+fn pi_path(
+    _runner: &dyn command::CommandRunner,
+    _path: &std::ffi::OsStr,
+) -> Option<std::ffi::OsString> {
+    None
+}
+
 fn executable(name: &str) -> Result<PathBuf, String> {
     let mut paths: Vec<PathBuf> =
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
@@ -1095,6 +1102,31 @@ mod tests {
         terminal::{PaneId, TerminalHost, TerminalPane},
     };
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn pi_path_skips_incompatible_node_and_preserves_other_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let node = |version: &str| {
+            let bin = root.path().join(version);
+            fs::create_dir(&bin).unwrap();
+            let file = bin.join("node");
+            fs::write(&file, format!("#!/bin/sh\necho v{version}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let old = node("16.15.1");
+        let early = node("22.18.0");
+        let usable = node("22.19.0");
+        let newer = node("24.22.1");
+        let runner = &command::SystemCommandRunner;
+        let path = env::join_paths([&old, &early, &usable, &newer]).unwrap();
+        assert_eq!(
+            pi_path(runner, &path),
+            Some(env::join_paths([&usable, &old, &early, &usable, &newer]).unwrap())
+        );
+        assert_eq!(pi_path(runner, newer.as_os_str()), None);
+        assert_eq!(pi_path(runner, old.as_os_str()), None);
+    }
 
     #[derive(Default)]
     struct FakeHost {
