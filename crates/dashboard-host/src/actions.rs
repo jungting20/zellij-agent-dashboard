@@ -41,9 +41,39 @@ const TOOLS: &[(&str, &str, &[&str])] = &[
 ];
 
 fn pi_path(
-    _runner: &dyn command::CommandRunner,
-    _path: &std::ffi::OsStr,
+    runner: &dyn command::CommandRunner,
+    path: &std::ffi::OsStr,
 ) -> Option<std::ffi::OsString> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let candidates =
+        env::split_paths(path).filter(|dir| dir.is_absolute() && dir.join("node").is_file());
+    for (index, dir) in candidates.enumerate() {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        let spec = CommandSpec::new(
+            dir.join("node"),
+            Some(remaining.min(Duration::from_millis(300))),
+            1024,
+        )
+        .args(["--version"]);
+        let Ok(bytes) = command::output(runner, spec) else {
+            continue;
+        };
+        let version = String::from_utf8_lossy(&bytes);
+        let mut parts = version
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(str::parse::<u32>);
+        let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if (major, minor) >= (22, 19) {
+            if index == 0 {
+                return None;
+            }
+            return env::join_paths(std::iter::once(dir).chain(env::split_paths(path))).ok();
+        }
+    }
     None
 }
 
@@ -351,6 +381,13 @@ fn launch(
     let mut args = vec![format!("ZAD_LAUNCH_ID={}", request.request_id).into()];
     if dashboard_orchestrator {
         args.push(format!("ZAD_GRID_LAUNCH={}", request.request_id).into());
+    }
+    if matches!(name, "pi" | "pi-orch") {
+        if let Some(path) = pi_path(deps.runner, &env::var_os("PATH").unwrap_or_default()) {
+            let mut assignment = std::ffi::OsString::from("PATH=");
+            assignment.push(path);
+            args.push(assignment);
+        }
     }
     args.push(exe.into_os_string());
     args.extend(flags.iter().map(std::ffi::OsString::from));
@@ -1105,20 +1142,30 @@ mod tests {
 
     #[test]
     fn pi_path_skips_incompatible_node_and_preserves_other_tools() {
+        struct NodeVersions;
+        impl CommandRunner for NodeVersions {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, CommandError> {
+                assert_eq!(spec.args, ["--version"]);
+                Ok(CommandOutput {
+                    success: true,
+                    code: Some(0),
+                    stdout: fs::read(&spec.program).unwrap(),
+                    stderr: vec![],
+                })
+            }
+        }
         let root = tempfile::tempdir().unwrap();
         let node = |version: &str| {
             let bin = root.path().join(version);
             fs::create_dir(&bin).unwrap();
-            let file = bin.join("node");
-            fs::write(&file, format!("#!/bin/sh\necho v{version}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(bin.join("node"), format!("v{version}\n")).unwrap();
             bin
         };
         let old = node("16.15.1");
         let early = node("22.18.0");
         let usable = node("22.19.0");
         let newer = node("24.22.1");
-        let runner = &command::SystemCommandRunner;
+        let runner = &NodeVersions;
         let path = env::join_paths([&old, &early, &usable, &newer]).unwrap();
         assert_eq!(
             pi_path(runner, &path),
