@@ -63,12 +63,12 @@ impl View {
             .collect();
         rows.sort_by_key(|&(a, root)| {
             (
+                !root.pinned,
                 !snapshot.pinned_sessions.contains(&a.identity.session_epoch),
                 a.identity.session_name.as_str(),
                 a.identity.session_epoch.as_str(),
                 root.pane.tab_id,
                 root.pane.tab_name.as_str(),
-                !root.pinned,
                 a.liveness != Liveness::Live,
                 a.status.rank(),
                 a.identity.pane_id,
@@ -1268,7 +1268,6 @@ mod tests {
         let new_agent = snapshot.agents.pop().unwrap();
         let alpha = snapshot.agents[0].identity.agent_id.clone();
         let beta = snapshot.agents[2].identity.agent_id.clone();
-        snapshot.agents[0].pinned = true;
         snapshot.agents[2].parent_id = Some(alpha.clone());
         let mut view = View::default();
         view.reconcile_selection(&snapshot);
@@ -1318,6 +1317,37 @@ mod tests {
         view.reconcile_selection(&snapshot);
         assert_eq!(view.selected_id.as_ref(), Some(&beta));
         assert_eq!(view.rows(&snapshot)[0].identity.agent_id, alpha);
+    }
+
+    #[test]
+    fn pinned_agent_precedes_pinned_session_across_tabs_and_unpin_restores_order() {
+        let mut snapshot = populated();
+        snapshot.agents.truncate(3);
+        for (i, agent) in snapshot.agents.iter_mut().enumerate() {
+            agent.pinned = false;
+            agent.parent_id = None;
+            let session = if i == 0 { "alpha" } else { "beta" };
+            agent.identity.session_name = session.into();
+            agent.identity.session_epoch = format!("{session}-epoch");
+            agent.pane.tab_id = Some(i as u32 + 1);
+            agent.pane.tab_name = format!("tab-{i}");
+        }
+        snapshot.pinned_sessions.insert("beta-epoch".into());
+        let alpha = snapshot.agents[0].identity.agent_id.clone();
+        let beta = snapshot.agents[1].identity.agent_id.clone();
+        let view = View::default();
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, beta);
+
+        snapshot.agents[0].pinned = true;
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, alpha);
+        snapshot.agents[0].pinned = false;
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, beta);
+
+        snapshot.agents[2].pinned = true;
+        let pinned_beta = snapshot.agents[2].identity.agent_id.clone();
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, pinned_beta);
+        snapshot.agents[2].pinned = false;
+        assert_eq!(view.rows(&snapshot)[0].identity.agent_id, beta);
     }
 
     #[test]

@@ -666,6 +666,10 @@ exec /bin/cat > pi-orch-input.log
             select_row(2, remote)
             os.write(clients[0].fd, b"S")
             wait_for("S pins only the selected session", lambda: saved_pins(remote_epoch))
+            wait_for("individual pin stays above a pinned session",
+                     lambda: dashboard_ready(remote["agent_id"])
+                     and screen_has_groups(local_group, session_group(other, 1, True)))
+            host_call("pin", local["agent_id"], "false")
             wait_for("pinned session is first and selected identity is preserved",
                      lambda: dashboard_ready(remote["agent_id"])
                      and screen_has_groups(session_group(other, 1, True), local_group))
@@ -683,10 +687,10 @@ exec /bin/cat > pi-orch-input.log
                                            and a["pane"]["presence"] == "present"), None))
             assert not added["pinned"]
             assert not next(a for a in discovered() if a["identity"] == remote)["pinned"]
-            assert next(a for a in discovered() if a["identity"] == local)["pinned"]
+            assert not next(a for a in discovered() if a["identity"] == local)["pinned"]
             wait_for("new agent joins the existing pinned group without duplicate rows",
                      lambda: screen_has_groups(session_group(other, 2, True), local_group)
-                     and dashboard_frame().count("new-remote-agent") == 1)
+                     and dashboard_frame(first, dashboard).count("new-remote-agent") == 1)
 
             def collector_polls(session):
                 return {p["plugin_id"]: p["polls"] for p in ping(session)
@@ -715,6 +719,7 @@ exec /bin/cat > pi-orch-input.log
             wait_for("unpinned session moves back and selected identity is preserved",
                      lambda: dashboard_ready(remote["agent_id"])
                      and screen_has_groups(local_group, session_group(other, 2)))
+            host_call("pin", local["agent_id"], "true")
             # Keep the local and remote fixture logs separate when checking input delivery.
             fresh = added["identity"]
             select_row(3, fresh)
